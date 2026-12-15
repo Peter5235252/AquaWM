@@ -60,7 +60,10 @@ impl AquaWM {
         let Some(focus) = pointer.current_focus() else {
             return false;
         };
-        with_pointer_constraint::<Self, _, _>(&focus, &pointer, |constraint| {
+        let Some(surface) = focus.wl_surface_owned() else {
+            return false;
+        };
+        with_pointer_constraint::<Self, _, _>(&surface, &pointer, |constraint| {
             let Some(constraint) = constraint else {
                 return false;
             };
@@ -116,7 +119,7 @@ impl AquaWM {
                 let pos = event.position_transformed(output_geo.size) + output_geo.loc.to_f64();
                 self.pointer_location = pos;
                 let serial = SERIAL_COUNTER.next_serial();
-                let under = self.surface_under(pos);
+                let under = self.pointer_focus_under(pos);
                 let Some(pointer) = self.seat.get_pointer() else {
                     return;
                 };
@@ -255,7 +258,7 @@ impl AquaWM {
                 let pos: smithay::utils::Point<f64, smithay::utils::Logical> = (nx, ny).into();
                 self.pointer_location = pos;
                 let serial = SERIAL_COUNTER.next_serial();
-                let under = self.surface_under(pos);
+                let under = self.pointer_focus_under(pos);
                 let Some(pointer) = self.seat.get_pointer() else {
                     return;
                 };
@@ -283,12 +286,13 @@ impl AquaWM {
                 };
                 let pos = event.position_transformed(output_geo.size) + output_geo.loc.to_f64();
                 self.pointer_location = pos;
-                let focus = self.surface_under(pos);
-                if let Some((surface, _)) = &focus {
+                let focus = self.pointer_focus_under(pos);
+                if let Some((focus_target, _)) = &focus {
+                    let surface = focus_target.wl_surface_owned();
                     if let Some(idx) = self.views.iter().position(|v| {
                         v.window
                             .wl_surface()
-                            .map(|s| s.as_ref() == surface)
+                            .map(|s| surface.as_ref() == Some(s.as_ref()))
                             .unwrap_or(false)
                     }) {
                         let id = self.views[idx].id;
@@ -325,7 +329,7 @@ impl AquaWM {
                     return;
                 };
                 let pos = event.position_transformed(output_geo.size) + output_geo.loc.to_f64();
-                let focus = self.surface_under(pos);
+                let focus = self.pointer_focus_under(pos);
                 let Some(touch) = self.seat.get_touch() else {
                     return;
                 };

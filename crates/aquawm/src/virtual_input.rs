@@ -144,7 +144,7 @@ impl Dispatch<ZwlrVirtualPointerV1, VirtualPointerData, AquaWM> for VirtualPoint
                 let pos: Point<f64, Logical> = (nx, ny).into();
                 state.pointer_location = pos;
                 let serial = SERIAL_COUNTER.next_serial();
-                let under = state.surface_under(pos);
+                let under = state.pointer_focus_under(pos);
                 if let Some(pointer) = state.seat.get_pointer() {
                     pointer.motion(
                         state,
@@ -188,7 +188,7 @@ impl Dispatch<ZwlrVirtualPointerV1, VirtualPointerData, AquaWM> for VirtualPoint
                     .into();
                 state.pointer_location = pos;
                 let serial = SERIAL_COUNTER.next_serial();
-                let under = state.surface_under(pos);
+                let under = state.pointer_focus_under(pos);
                 if let Some(pointer) = state.seat.get_pointer() {
                     pointer.motion(
                         state,

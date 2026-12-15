@@ -35,9 +35,8 @@ pub fn init_winit(
         .ok()
         .and_then(|device| device.try_get_render_node().ok().flatten())
         .map(|node| node.dev_id());
-    data.state
-        .enable_dmabuf(dmabuf_formats, dmabuf_render_formats, dmabuf_device);
-    let state = &mut data.state;
+    data.enable_dmabuf(dmabuf_formats, dmabuf_render_formats, dmabuf_device);
+    let state = &mut *data;
 
     let mode = Mode {
         size: backend.window_size(),
@@ -61,7 +60,7 @@ pub fn init_winit(
     event_loop
         .handle()
         .insert_source(winit, move |event, _, data: &mut CalloopData| {
-            let state = &mut data.state;
+            let state = &mut *data;
             match event {
                 WinitEvent::Resized { size, .. } => {
                     state.output.change_current_state(

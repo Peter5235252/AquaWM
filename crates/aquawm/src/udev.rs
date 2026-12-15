@@ -155,7 +155,7 @@ pub fn init_udev(
         .handle()
         .insert_source(pad_input, |event, _, data: &mut CalloopData| {
             use crate::pad_input::PadEvent;
-            let Some(pad) = data.state.tablet_pad.clone() else {
+            let Some(pad) = data.tablet_pad.clone() else {
                 return;
             };
             match event {
@@ -194,16 +194,16 @@ pub fn init_udev(
         |mut event, _, data: &mut CalloopData| {
             if let InputEvent::DeviceAdded { device } = &mut event {
                 if device.has_capability(DeviceCapability::Keyboard)
-                    && let Some(led_state) = data.state.seat.get_keyboard().map(|k| k.led_state())
+                    && let Some(led_state) = data.seat.get_keyboard().map(|k| k.led_state())
                 {
                     device.led_update(led_state.into());
                 }
                 if device.has_capability(DeviceCapability::TabletTool) {
                     let desc = TabletDescriptor::from(&*device);
-                    let tablet_seat = data.state.seat.tablet_seat();
-                    let handle = tablet_seat
-                        .add_tablet::<crate::state::AquaWM>(&data.state.display_handle, &desc);
-                    data.state.tablet_handle = Some(handle);
+                    let tablet_seat = data.seat.tablet_seat();
+                    let handle =
+                        tablet_seat.add_tablet::<crate::state::AquaWM>(&data.display_handle, &desc);
+                    data.tablet_handle = Some(handle);
                 }
                 if device.has_capability(DeviceCapability::TabletPad) {
                     let buttons = device.tablet_pad_number_of_buttons().max(0) as u32;
@@ -243,24 +243,18 @@ pub fn init_udev(
                         buttons,
                         groups,
                     };
-                    let tablet_seat = data.state.seat.tablet_seat();
-                    let handle = tablet_seat
-                        .add_pad::<crate::state::AquaWM>(&data.state.display_handle, &desc);
-                    data.state.tablet_pad = Some(handle);
-                    data.state.tablet_pad_descriptor = Some(desc);
-                    let focus = data
-                        .state
-                        .seat
-                        .get_keyboard()
-                        .and_then(|k| k.current_focus());
-                    if let (Some(pad), Some(tablet)) =
-                        (&data.state.tablet_pad, &data.state.tablet_handle)
-                    {
+                    let tablet_seat = data.seat.tablet_seat();
+                    let handle =
+                        tablet_seat.add_pad::<crate::state::AquaWM>(&data.display_handle, &desc);
+                    data.tablet_pad = Some(handle);
+                    data.tablet_pad_descriptor = Some(desc);
+                    let focus = data.seat.get_keyboard().and_then(|k| k.current_focus());
+                    if let (Some(pad), Some(tablet)) = (&data.tablet_pad, &data.tablet_handle) {
                         pad.set_focus(focus, tablet);
                     }
                 }
             }
-            data.state.process_input_event(event);
+            data.process_input_event(event);
             data.request_redraw();
         },
     )?;
@@ -373,7 +367,7 @@ fn create_and_store_hardware(
         .map(|info| info.gamma_length())
         .unwrap_or(0);
     if gamma_size > 0 {
-        data.state.gamma_size = gamma_size;
+        data.gamma_size = gamma_size;
     }
     let name = connector_name(&connector_info);
     let mode_list = connector_info.modes().to_vec();
@@ -389,7 +383,7 @@ fn create_and_store_hardware(
             }
         })
         .collect();
-    let mode_id = choose_mode_index(&mode_infos, &data.state.config.outputs, &name);
+    let mode_id = choose_mode_index(&mode_infos, &data.config.outputs, &name);
     let drm_mode = mode_list[mode_id];
     let wl_mode = wl_mode_from_drm(&drm_mode);
     let planes = drm.planes(&crtc).ok();
@@ -405,8 +399,7 @@ fn create_and_store_hardware(
     let context = EGLContext::new(&egl_display)?;
     let mut renderer = aquawm_egl::new_gles_renderer(context)?;
     let render_format_set = renderer.egl_context().dmabuf_render_formats().clone();
-    data.state
-        .enable_dmabuf(renderer.dmabuf_formats(), render_format_set, dmabuf_device);
+    data.enable_dmabuf(renderer.dmabuf_formats(), render_format_set, dmabuf_device);
     let render_formats: Vec<_> = renderer
         .egl_context()
         .dmabuf_render_formats()
@@ -437,9 +430,9 @@ fn create_and_store_hardware(
             model: "Display".into(),
         },
     );
-    let _global = output.create_global::<AquaWM>(&data.state.display_handle);
+    let _global = output.create_global::<AquaWM>(&data.display_handle);
     output.set_preferred(wl_mode);
-    let initial_scale = data.state.config.output_scale(&name) as f64;
+    let initial_scale = data.config.output_scale(&name) as f64;
     output.change_current_state(
         Some(wl_mode),
         Some(Transform::Normal),
@@ -457,11 +450,11 @@ fn create_and_store_hardware(
         &DrmOutputRenderElements::default(),
     )?;
 
-    let old_output = std::mem::replace(&mut data.state.output, output.clone());
-    data.state.space.unmap_output(&old_output);
-    data.state.space.map_output(&output, (0, 0));
-    data.state.sync_output_scale();
-    data.state.arrange();
+    let old_output = std::mem::replace(&mut data.output, output.clone());
+    data.space.unmap_output(&old_output);
+    data.space.map_output(&output, (0, 0));
+    data.sync_output_scale();
+    data.arrange();
 
     data.hardware = Some(HardwareBackend {
         session: session.clone(),
@@ -515,11 +508,7 @@ pub fn sync_output_mode(data: &mut CalloopData) {
     if hw.paused || hw.mode_infos.is_empty() {
         return;
     }
-    let idx = choose_mode_index(
-        &hw.mode_infos,
-        &data.state.config.outputs,
-        &hw.connector_name,
-    );
+    let idx = choose_mode_index(&hw.mode_infos, &data.config.outputs, &hw.connector_name);
     let desired = hw.mode_infos[idx];
     if desired == hw.applied_mode {
         return;
@@ -540,22 +529,22 @@ pub fn sync_output_mode(data: &mut CalloopData) {
                 "output {}: applied mode {}x{}@{} mHz",
                 hw.connector_name, desired.width, desired.height, desired.refresh_mhz
             );
-            let scale = data.state.config.output_scale(&hw.connector_name) as f64;
-            data.state.output.change_current_state(
+            let scale = data.config.output_scale(&hw.connector_name) as f64;
+            data.output.change_current_state(
                 Some(wl_mode),
                 Some(Transform::Normal),
                 Some(Scale::Fractional(scale)),
                 None,
             );
-            data.state.shaders.rounded = None;
-            data.state.shaders.blur_down = None;
-            data.state.shaders.blur_up = None;
-            data.state.shaders.border = None;
-            data.state.shaders.shadow = None;
-            smithay::desktop::layer_map_for_output(&data.state.output).arrange();
-            data.state.arrange();
-            if data.state.gamma_lut.is_some() {
-                data.state.gamma_dirty = true;
+            data.shaders.rounded = None;
+            data.shaders.blur_down = None;
+            data.shaders.blur_up = None;
+            data.shaders.border = None;
+            data.shaders.shadow = None;
+            smithay::desktop::layer_map_for_output(&data.output).arrange();
+            data.arrange();
+            if data.gamma_lut.is_some() {
+                data.gamma_dirty = true;
             }
         }
         Err(e) => {
@@ -570,10 +559,10 @@ pub fn sync_output_mode(data: &mut CalloopData) {
 
 /// Apply the pending gamma LUT to the DRM CRTC if it changed.
 pub(crate) fn apply_gamma(data: &mut CalloopData) {
-    let Some(lut) = data.state.gamma_lut.clone() else {
+    let Some(lut) = data.gamma_lut.clone() else {
         // Reset to a linear ramp when the control was destroyed.
-        if data.state.gamma_dirty {
-            data.state.gamma_dirty = false;
+        if data.gamma_dirty {
+            data.gamma_dirty = false;
             if let Some(hw) = data.hardware.as_mut()
                 && !hw.paused
                 && let Ok(info) = hw.fd.get_crtc(hw.crtc)
@@ -589,10 +578,10 @@ pub(crate) fn apply_gamma(data: &mut CalloopData) {
         }
         return;
     };
-    if !data.state.gamma_dirty {
+    if !data.gamma_dirty {
         return;
     }
-    data.state.gamma_dirty = false;
+    data.gamma_dirty = false;
     let Some(hw) = data.hardware.as_mut() else {
         return;
     };
@@ -616,17 +605,25 @@ pub(crate) fn apply_gamma(data: &mut CalloopData) {
 }
 
 pub(crate) fn render_hardware(data: &mut CalloopData) {
-    let Some(hw) = data.hardware.as_mut() else {
+    let Some(mut hw) = data.hardware.take() else {
         return;
     };
     if hw.paused {
+        data.hardware = Some(hw);
         return;
     }
-    let state = &mut data.state;
+    let needs_animation_tick = render_hardware_inner(&mut hw, data);
+    data.hardware = Some(hw);
+    if needs_animation_tick && data.has_running_animations() {
+        data.request_redraw_after(std::time::Duration::from_millis(16));
+    }
+}
+
+fn render_hardware_inner(hw: &mut HardwareBackend, state: &mut AquaWM) -> bool {
     state.tick_animations();
     state.ensure_wallpaper();
     let Some(mode) = state.output.current_mode() else {
-        return;
+        return false;
     };
     let logical_size: Size<i32, Logical> = state
         .space
@@ -707,9 +704,7 @@ pub(crate) fn render_hardware(data: &mut CalloopData) {
         state.present_presentation_feedback();
         let _ = state.display_handle.flush_clients();
     }
-    if needs_animation_tick && data.state.has_running_animations() {
-        data.request_redraw_after(std::time::Duration::from_millis(16));
-    }
+    needs_animation_tick
 }
 
 #[cfg(test)]

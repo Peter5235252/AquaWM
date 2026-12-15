@@ -1,5 +1,6 @@
 //! AquaWM compositor entry point (nested Smithay/winit MVP).
 
+mod focus;
 mod gamma;
 mod grabs;
 mod handlers;
@@ -22,28 +23,17 @@ use smithay::reexports::calloop::EventLoop;
 use smithay::reexports::calloop::channel;
 use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::wayland_server::{Display, DisplayHandle};
-use smithay::wayland::selection::SelectionTarget;
 use smithay::wayland::socket::ListeningSocketSource;
-use smithay::wayland::xwayland_shell::{XWaylandShellHandler, XWaylandShellState};
-use smithay::xwayland::xwm::{
-    Reorder, ResizeEdge as XwmResizeEdge, WmWindowProperty, X11Window, XwmId,
-};
-use smithay::xwayland::{X11Surface, X11Wm, XWayland, XWaylandEvent, XwmHandler};
+use smithay::xwayland::{X11Wm, XWayland, XWaylandEvent};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::io::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
-pub struct CalloopData {
-    pub state: state::AquaWM,
-    pub hardware: Option<udev::HardwareBackend>,
-    pub pending_command: Option<String>,
-    pub redraw_queued: bool,
-}
+pub type CalloopData = state::AquaWM;
 
-impl CalloopData {
+impl state::AquaWM {
     /// Ask the hardware backend to render a frame soon (no-op for winit,
     /// which drives redraws from its own event source).
     pub fn request_redraw(&mut self) {
@@ -55,7 +45,7 @@ impl CalloopData {
             return;
         }
         self.redraw_queued = true;
-        let handle = self.state.loop_handle.clone();
+        let handle = self.loop_handle.clone();
         let inserted = handle.insert_source(
             Timer::from_duration(delay),
             |_, _, data: &mut CalloopData| {
@@ -120,8 +110,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .insert_source(signal_channel, |event, _, data| {
             if let channel::Event::Msg(signal) = event {
                 tracing::info!(signal, "received signal, shutting down");
-                data.state.notify(aquawm_proto::Event::Shutdown);
-                data.state.loop_signal.stop();
+                data.notify(aquawm_proto::Event::Shutdown);
+                data.loop_signal.stop();
             }
         })?;
     // signal-hook installs process-wide handlers without changing the signal
@@ -148,7 +138,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         |client_stream, _, data: &mut CalloopData| {
             let client_state = Arc::new(ClientState::default());
             match data
-                .state
                 .display_handle
                 .insert_client(client_stream, client_state)
             {
@@ -185,7 +174,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let config_socket = cli.config_socket.unwrap_or_else(default_socket_path);
-    let state = state::AquaWM::new(
+    let mut data = state::AquaWM::new(
         &mut event_loop,
         &display_handle,
         socket_name.clone(),
@@ -194,11 +183,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         config_socket,
         want_xwayland,
     )?;
+    data.pending_command = pending_command;
 
     event_loop.handle().insert_source(
         WaylandSource::new(display),
         |(), display, data: &mut CalloopData| {
-            match display.dispatch_clients(&mut data.state) {
+            match display.dispatch_clients(data) {
                 Ok(n) => tracing::debug!("dispatched {n} wayland requests"),
                 Err(e) => tracing::error!("wayland dispatch error: {e}"),
             }
@@ -211,12 +201,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     )?;
 
-    let mut data = CalloopData {
-        state,
-        hardware: None,
-        pending_command,
-        redraw_queued: false,
-    };
     // XWayland: spawn the server and attach our X11 window manager once it is
     // ready. The config program is started once `DISPLAY` is known (or right
     // away if XWayland is disabled or fails), so config programs can spawn
@@ -242,14 +226,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         } => {
                             match X11Wm::start_wm(
                                 wm_loop_handle.clone(),
+                                &data.display_handle,
                                 x11_socket,
                                 client.clone(),
                             ) {
                                 Ok(wm) => {
-                                    data.state.xwm = Some(wm);
-                                    data.state.x11_display = Some(display_number);
+                                    data.xwm = Some(wm);
+                                    data.x11_display = Some(display_number);
                                     tracing::info!(display_number, "XWayland ready");
-                                    data.state.notify(aquawm_proto::Event::XWaylandReady {
+                                    data.notify(aquawm_proto::Event::XWaylandReady {
                                         display: display_number,
                                     });
                                 }
@@ -258,16 +243,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 }
                             }
                             let env = [("DISPLAY".to_string(), format!(":{display_number}"))];
-                            data.state.start_config_program(&env);
+                            data.start_config_program(&env);
                             if let Some(command) = data.pending_command.take() {
-                                data.state.spawn_shell(&command, Some(display_number));
+                                data.spawn_shell(&command, Some(display_number));
                             }
                         }
                         XWaylandEvent::Error => {
                             tracing::warn!("XWayland failed to start");
-                            data.state.start_config_program(&[]);
+                            data.start_config_program(&[]);
                             if let Some(command) = data.pending_command.take() {
-                                data.state.spawn_shell(&command, None);
+                                data.spawn_shell(&command, None);
                             }
                         }
                     },
@@ -275,16 +260,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             Err(e) => {
                 tracing::warn!("could not spawn XWayland (X11 apps unavailable): {e}");
-                data.state.start_config_program(&[]);
+                data.start_config_program(&[]);
                 if let Some(command) = data.pending_command.take() {
-                    data.state.spawn_shell(&command, None);
+                    data.spawn_shell(&command, None);
                 }
             }
         }
     } else {
-        data.state.start_config_program(&[]);
+        data.start_config_program(&[]);
         if let Some(command) = data.pending_command.take() {
-            data.state.spawn_shell(&command, None);
+            data.spawn_shell(&command, None);
         }
     }
 
@@ -309,104 +294,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     event_loop.run(None, &mut data, |_| {})?;
 
-    if let Some(service) = data.state.config_service.take() {
+    if let Some(service) = data.config_service.take() {
         service.stop();
     }
     Ok(())
-}
-
-impl XWaylandShellHandler for CalloopData {
-    fn xwayland_shell_state(&mut self) -> &mut XWaylandShellState {
-        self.state.xwayland_shell_state()
-    }
-}
-
-impl XwmHandler for CalloopData {
-    fn xwm_state(&mut self, xwm: XwmId) -> &mut X11Wm {
-        XwmHandler::xwm_state(&mut self.state, xwm)
-    }
-    fn new_window(&mut self, xwm: XwmId, window: X11Surface) {
-        XwmHandler::new_window(&mut self.state, xwm, window)
-    }
-    fn new_override_redirect_window(&mut self, xwm: XwmId, window: X11Surface) {
-        XwmHandler::new_override_redirect_window(&mut self.state, xwm, window)
-    }
-    fn map_window_request(&mut self, xwm: XwmId, window: X11Surface) {
-        XwmHandler::map_window_request(&mut self.state, xwm, window)
-    }
-    fn mapped_override_redirect_window(&mut self, xwm: XwmId, window: X11Surface) {
-        XwmHandler::mapped_override_redirect_window(&mut self.state, xwm, window)
-    }
-    fn unmapped_window(&mut self, xwm: XwmId, window: X11Surface) {
-        XwmHandler::unmapped_window(&mut self.state, xwm, window)
-    }
-    fn destroyed_window(&mut self, xwm: XwmId, window: X11Surface) {
-        XwmHandler::destroyed_window(&mut self.state, xwm, window)
-    }
-    fn configure_request(
-        &mut self,
-        xwm: XwmId,
-        window: X11Surface,
-        x: Option<i32>,
-        y: Option<i32>,
-        w: Option<u32>,
-        h: Option<u32>,
-        reorder: Option<Reorder>,
-    ) {
-        XwmHandler::configure_request(&mut self.state, xwm, window, x, y, w, h, reorder)
-    }
-    fn configure_notify(
-        &mut self,
-        xwm: XwmId,
-        window: X11Surface,
-        geometry: smithay::utils::Rectangle<i32, smithay::utils::Logical>,
-        above: Option<X11Window>,
-    ) {
-        XwmHandler::configure_notify(&mut self.state, xwm, window, geometry, above)
-    }
-    fn property_notify(&mut self, xwm: XwmId, window: X11Surface, property: WmWindowProperty) {
-        XwmHandler::property_notify(&mut self.state, xwm, window, property)
-    }
-    fn allow_selection_access(&mut self, xwm: XwmId, selection: SelectionTarget) -> bool {
-        XwmHandler::allow_selection_access(&mut self.state, xwm, selection)
-    }
-    fn send_selection(
-        &mut self,
-        xwm: XwmId,
-        selection: SelectionTarget,
-        mime_type: String,
-        fd: OwnedFd,
-    ) {
-        XwmHandler::send_selection(&mut self.state, xwm, selection, mime_type, fd)
-    }
-    fn new_selection(&mut self, xwm: XwmId, selection: SelectionTarget, mime_types: Vec<String>) {
-        XwmHandler::new_selection(&mut self.state, xwm, selection, mime_types)
-    }
-    fn cleared_selection(&mut self, xwm: XwmId, selection: SelectionTarget) {
-        XwmHandler::cleared_selection(&mut self.state, xwm, selection)
-    }
-    fn maximize_request(&mut self, xwm: XwmId, window: X11Surface) {
-        XwmHandler::maximize_request(&mut self.state, xwm, window)
-    }
-    fn unmaximize_request(&mut self, xwm: XwmId, window: X11Surface) {
-        XwmHandler::unmaximize_request(&mut self.state, xwm, window)
-    }
-    fn fullscreen_request(&mut self, xwm: XwmId, window: X11Surface) {
-        XwmHandler::fullscreen_request(&mut self.state, xwm, window)
-    }
-    fn unfullscreen_request(&mut self, xwm: XwmId, window: X11Surface) {
-        XwmHandler::unfullscreen_request(&mut self.state, xwm, window)
-    }
-    fn move_request(&mut self, xwm: XwmId, window: X11Surface, button: u32) {
-        XwmHandler::move_request(&mut self.state, xwm, window, button)
-    }
-    fn resize_request(
-        &mut self,
-        xwm: XwmId,
-        window: X11Surface,
-        button: u32,
-        resize_edge: XwmResizeEdge,
-    ) {
-        XwmHandler::resize_request(&mut self.state, xwm, window, button, resize_edge)
-    }
 }

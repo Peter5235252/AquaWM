@@ -8,14 +8,14 @@ use smithay::desktop::{
     PopupGrab, PopupKeyboardGrab, PopupKind, PopupPointerGrab, find_popup_root_surface,
     get_popup_toplevel_coords,
 };
-use smithay::input::pointer::PointerHandle;
+use smithay::input::dnd::{DndGrabHandler, DndTarget, GrabType, Source, DnDGrab};
+use smithay::input::pointer::{Focus as PointerFocusMode, PointerHandle};
 use smithay::input::{Seat, SeatHandler, SeatState};
 use smithay::reexports::wayland_server::backend::{
     ClientData, ClientId as WaylandClientId, DisconnectReason,
 };
 use smithay::reexports::wayland_server::protocol::wl_buffer;
 use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
-use smithay::reexports::wayland_server::protocol::wl_data_source::WlDataSource;
 use smithay::reexports::wayland_server::protocol::wl_seat;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, Resource};
@@ -48,9 +48,8 @@ use smithay::wayland::xdg_activation::{
 };
 use smithay::wayland::output::OutputHandler;
 use smithay::wayland::selection::data_device::{
-    ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
-    clear_data_device_selection, request_data_device_client_selection, set_data_device_focus,
-    set_data_device_selection,
+    DataDeviceHandler, DataDeviceState, WaylandDndGrabHandler, clear_data_device_selection,
+    request_data_device_client_selection, set_data_device_focus, set_data_device_selection,
 };
 use smithay::wayland::selection::ext_data_control::{
     DataControlHandler as ExtDataControlHandler, DataControlState as ExtDataControlState,
@@ -144,8 +143,8 @@ impl ShmHandler for AquaWM {
 
 impl SeatHandler for AquaWM {
     type KeyboardFocus = WlSurface;
-    type PointerFocus = WlSurface;
-    type TouchFocus = WlSurface;
+    type PointerFocus = crate::focus::PointerFocus;
+    type TouchFocus = crate::focus::PointerFocus;
 
     fn seat_state(&mut self) -> &mut SeatState<Self> {
         &mut self.seat_state
@@ -229,8 +228,7 @@ impl SelectionHandler for AquaWM {
     ) {
         debug!(?user_data, %mime_type, "wayland client requested X11 selection");
         if let Some(xwm) = self.xwm.as_mut() {
-            if let Err(e) = xwm.send_selection(*user_data, mime_type, fd, self.loop_handle.clone())
-            {
+            if let Err(e) = xwm.send_selection(*user_data, mime_type, fd) {
                 debug!("failed to read X11 selection for Wayland client: {e}");
             }
         }
@@ -238,47 +236,77 @@ impl SelectionHandler for AquaWM {
 }
 
 impl DataDeviceHandler for AquaWM {
-    fn data_device_state(&self) -> &DataDeviceState {
-        &self.data_device_state
+    fn data_device_state(&mut self) -> &mut DataDeviceState {
+        &mut self.data_device_state
     }
 }
 
-impl ClientDndGrabHandler for AquaWM {
-    fn started(
+impl WaylandDndGrabHandler for AquaWM {
+    fn dnd_requested<S: Source>(
         &mut self,
-        _source: Option<WlDataSource>,
+        source: S,
         icon: Option<WlSurface>,
-        _seat: Seat<Self>,
+        seat: Seat<Self>,
+        serial: Serial,
+        type_: GrabType,
     ) {
         debug!(has_icon = icon.is_some(), "client drag-and-drop started");
         self.dnd_icon = icon;
+        match type_ {
+            GrabType::Pointer => {
+                let Some(pointer) = seat.get_pointer() else {
+                    return;
+                };
+                let Some(start_data) = pointer.grab_start_data() else {
+                    return;
+                };
+                let grab = DnDGrab::new_pointer(&self.display_handle, start_data, source, seat);
+                pointer.set_grab(self, grab, serial, PointerFocusMode::Keep);
+            }
+            GrabType::Touch => {
+                let Some(touch) = seat.get_touch() else {
+                    return;
+                };
+                let Some(start_data) = touch.grab_start_data() else {
+                    return;
+                };
+                let grab = DnDGrab::new_touch(&self.display_handle, start_data, source, seat);
+                touch.set_grab(self, grab, serial);
+            }
+        }
     }
+}
 
-    fn dropped(&mut self, _target: Option<WlSurface>, validated: bool, _seat: Seat<Self>) {
+impl DndGrabHandler for AquaWM {
+    fn dropped(
+        &mut self,
+        _target: Option<DndTarget<'_, Self>>,
+        validated: bool,
+        _seat: Seat<Self>,
+        _location: Point<f64, Logical>,
+    ) {
         debug!(validated, "client drag-and-drop ended");
         self.dnd_icon = None;
     }
 }
 
-impl ServerDndGrabHandler for AquaWM {}
-
 impl OutputHandler for AquaWM {}
 
 impl PrimarySelectionHandler for AquaWM {
-    fn primary_selection_state(&self) -> &PrimarySelectionState {
-        &self.primary_selection_state
+    fn primary_selection_state(&mut self) -> &mut PrimarySelectionState {
+        &mut self.primary_selection_state
     }
 }
 
 impl WlrDataControlHandler for AquaWM {
-    fn data_control_state(&self) -> &WlrDataControlState {
-        &self.wlr_data_control_state
+    fn data_control_state(&mut self) -> &mut WlrDataControlState {
+        &mut self.wlr_data_control_state
     }
 }
 
 impl ExtDataControlHandler for AquaWM {
-    fn data_control_state(&self) -> &ExtDataControlState {
-        &self.ext_data_control_state
+    fn data_control_state(&mut self) -> &mut ExtDataControlState {
+        &mut self.ext_data_control_state
     }
 }
 
@@ -459,7 +487,12 @@ impl SessionLockHandler for AquaWM {
 
 impl PointerConstraintsHandler for AquaWM {
     fn new_constraint(&mut self, surface: &WlSurface, pointer: &PointerHandle<Self>) {
-        if pointer.current_focus().as_ref() == Some(surface) {
+        if pointer
+            .current_focus()
+            .and_then(|f| f.wl_surface_owned())
+            .as_ref()
+            == Some(surface)
+        {
             with_pointer_constraint::<Self, _, _>(surface, pointer, |constraint| {
                 if let Some(constraint) = constraint
                     && !constraint.is_active()
@@ -817,7 +850,12 @@ impl XwmHandler for AquaWM {
             }
         };
         match result {
-            Ok(()) => debug!(?selection, %mime_type, "forwarded Wayland selection to X11"),
+            Ok(()) => {
+                debug!(?selection, %mime_type, "forwarded Wayland selection to X11");
+                // Flush the wl_data_source.send event queued for the Wayland
+                // owner; this callback runs outside the Wayland event source.
+                let _ = self.display_handle.flush_clients();
+            }
             Err(e) => debug!("Wayland selection unavailable for X11 client: {e}"),
         }
     }
@@ -833,6 +871,9 @@ impl XwmHandler for AquaWM {
                 set_primary_selection(&self.display_handle, &self.seat, mime_types, selection)
             }
         }
+        // The X11 event source runs outside the Wayland dispatch callback;
+        // flush the selection offer to the focused Wayland client promptly.
+        let _ = self.display_handle.flush_clients();
     }
 
     fn cleared_selection(&mut self, _xwm: XwmId, selection: SelectionTarget) {
@@ -847,6 +888,7 @@ impl XwmHandler for AquaWM {
             }
             SelectionTarget::Primary => clear_primary_selection(&self.display_handle, &self.seat),
         }
+        let _ = self.display_handle.flush_clients();
     }
 
     fn maximize_request(&mut self, _xwm: XwmId, window: X11Surface) {
@@ -962,7 +1004,8 @@ fn check_pointer_grab(
     }
     let start_data = pointer.grab_start_data()?;
     let (focus, _) = start_data.focus.as_ref()?;
-    if !focus.id().same_client_as(&surface.id()) {
+    let wl_surface = focus.wl_surface()?;
+    if !wl_surface.id().same_client_as(&surface.id()) {
         return None;
     }
     Some(start_data)

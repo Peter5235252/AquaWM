@@ -33,7 +33,7 @@ configuration protocol, plus a built-in effects/decorations pipeline.
   backoff, blocking client helper, validation helper.
 - `crates/aquawm-ctl` — `aquawm-ctl` CLI and headless `aquawm-configd` host.
 - `crates/aquawm-egl` — approved low-level safe-API shim (Wayland source/EGL bootstrap/framebuffer reset/shm+dmabuf copy).
-- `vendor/smithay` — locally patched Smithay 0.7 (third-party MIT code) adding tablet-pad protocol objects (`zwp_tablet_pad_v2`, pad groups/rings/strips).
+- `vendor/smithay` — locally patched Smithay 0.7 (third-party MIT code) adding tablet-pad protocol objects (`zwp_tablet_pad_v2`, pad groups/rings/strips) and XDND drag-and-drop bridging (`X11Wm`/`XwmOfferData` plus the generic input DnD helpers).
 - `crates/aquawm` — the compositor binary:
   - Smithay + calloop + pure-Rust `wayland-server`, winit/GLES nested backend
     and udev/DRM/GBM/libseat/libinput hardware backend;
@@ -64,6 +64,8 @@ configuration protocol, plus a built-in effects/decorations pipeline.
     locks, keyboard shortcuts inhibitors, and session-lock input blocking;
   - clipboard: data_device, primary selection, wlr-data-control and
     ext-data-control, with bidirectional XWayland clipboard/primary bridging;
+    drag-and-drop bridges X11 XDND and Wayland data_device in both directions
+    (including file/text mime transfer);
   - XWayland with an X11 WM (`X11Wm`/`XwmHandler`) sharing the same tiling,
     float, fullscreen, maximize, workspace and rule flows; X11 keyboard focus,
     close, title/class notifications, override-redirect handling, and rule
@@ -196,12 +198,11 @@ NixOS: `nix develop`, `nix build`, or import `nixosModules.aquawm` and set
   not implemented.
 - linux-dmabuf exposes a v3 format global without v4 per-surface feedback;
   screen capture dmabuf buffers require linear single-plane ABGR/XBGR buffers.
-- X11 drag-and-drop (XDnD) is not bridged to Wayland DnD. Gamma control is
-  applied on DRM hardware and accepted as a no-op on winit. Tablet pad
-  buttons/groups/rings/strips are supported via a patched local Smithay copy
-  and a secondary libinput pad source; hardware LED feedback is accepted as a
-  no-op. Presentation feedback is emitted for toplevel/layer/lock surfaces on
-  each composed frame.
+- Gamma control is applied on DRM hardware and accepted as a no-op on winit.
+  Tablet pad buttons/groups/rings/strips are supported via a patched local
+  Smithay copy and a secondary libinput pad source; hardware LED feedback is
+  accepted as a no-op. Presentation feedback is emitted for
+  toplevel/layer/lock surfaces on each composed frame.
 - Window rules are evaluated at first commit and re-evaluated when
   app_id/class/title or config rules change. Removing a workspace rule leaves
   the window on its current workspace instead of restoring the previous one.

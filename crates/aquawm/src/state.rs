@@ -1,6 +1,7 @@
 //! Core compositor state: views/tiling, configuration application, protocol
 //! request dispatch, and action handling.
 
+use crate::focus::PointerFocus;
 use crate::gamma::GammaControlManagerState;
 use crate::imagecopy::{ImageCopyCaptureState, PendingExtCapture};
 use crate::screencopy::{PendingScreencopy, ScreencopyState};
@@ -263,6 +264,9 @@ pub struct AquaWM {
     pub xwayland_shell_state: XWaylandShellState,
     pub xwm: Option<X11Wm>,
     pub x11_display: Option<u32>,
+    pub hardware: Option<crate::udev::HardwareBackend>,
+    pub pending_command: Option<String>,
+    pub redraw_queued: bool,
     pub popups: PopupManager,
     pub output: Output,
     pub pointer_location: Point<f64, Logical>,
@@ -540,7 +544,7 @@ impl AquaWM {
             .clone()
             .insert_source(event_channel, |event, _, data: &mut crate::CalloopData| {
                 if let channel::Event::Msg(service_event) = event {
-                    data.state.on_service_event(service_event);
+                    data.on_service_event(service_event);
                     crate::udev::sync_output_mode(data);
                     data.request_redraw();
                 }
@@ -612,6 +616,9 @@ impl AquaWM {
             xwayland_shell_state,
             xwm: None,
             x11_display: None,
+            hardware: None,
+            pending_command: None,
+            redraw_queued: false,
             popups,
             output,
             pointer_location: (640.0, 400.0).into(),
@@ -2256,7 +2263,7 @@ impl AquaWM {
             self.views[idx].h.max(1),
         );
         let location = self.pointer_location;
-        let focus = self.surface_under(location);
+        let focus = self.pointer_focus_under(location);
         let start_data = smithay::input::pointer::GrabStartData {
             focus,
             button,
@@ -2641,6 +2648,39 @@ impl AquaWM {
         )
     }
 
+    pub fn pointer_focus_under(
+        &self,
+        pos: Point<f64, Logical>,
+    ) -> Option<(PointerFocus, Point<f64, Logical>)> {
+        if let Some((surface, point, _)) =
+            self.layer_surface_under_in(&[Layer::Overlay, Layer::Top], pos)
+        {
+            return Some((PointerFocus::WlSurface(surface), point));
+        }
+        if let Some((window, location)) = self.space.element_under(pos) {
+            if let Some(x11) = window.x11_surface() {
+                return x11
+                    .surface_under(pos - location.to_f64(), (0, 0), WindowSurfaceType::ALL)
+                    .map(|(_, point)| {
+                        (
+                            PointerFocus::X11Surface(x11.clone()),
+                            (point + location).to_f64(),
+                        )
+                    });
+            }
+            return window
+                .surface_under(pos - location.to_f64(), WindowSurfaceType::ALL)
+                .map(|(surface, point)| {
+                    (
+                        PointerFocus::WlSurface(surface),
+                        (point + location).to_f64(),
+                    )
+                });
+        }
+        self.layer_surface_under_in(&[Layer::Bottom, Layer::Background], pos)
+            .map(|(surface, point, _)| (PointerFocus::WlSurface(surface), point))
+    }
+
     pub fn surface_under(
         &self,
         pos: Point<f64, Logical>,
@@ -2741,7 +2781,7 @@ impl AquaWM {
             self.views[idx].h.max(1),
         );
         let location = self.pointer_location;
-        let focus = self.surface_under(location);
+        let focus = self.pointer_focus_under(location);
         let start_data = smithay::input::pointer::GrabStartData {
             focus,
             button,

@@ -1,6 +1,7 @@
 //! Pointer grabs for interactive window move/resize (Super+drag and
 //! client-initiated xdg-shell moves/resizes).
 
+use crate::focus::PointerFocus;
 use crate::state::AquaWM;
 use smithay::input::pointer::{
     AxisFrame, ButtonEvent, GestureHoldBeginEvent, GestureHoldEndEvent, GesturePinchBeginEvent,
@@ -8,7 +9,6 @@ use smithay::input::pointer::{
     GestureSwipeUpdateEvent, GrabStartData as PointerGrabStartData, MotionEvent, PointerGrab,
     PointerInnerHandle, RelativeMotionEvent,
 };
-use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{Logical, Point};
 
 pub const EDGE_TOP: u8 = 1;
@@ -43,7 +43,7 @@ impl PointerGrab<AquaWM> for ViewGrab {
         &mut self,
         data: &mut AquaWM,
         handle: &mut PointerInnerHandle<'_, AquaWM>,
-        _focus: Option<(WlSurface, Point<f64, Logical>)>,
+        _focus: Option<(PointerFocus, Point<f64, Logical>)>,
         event: &MotionEvent,
     ) {
         handle.motion(data, None, event);
@@ -102,7 +102,7 @@ impl PointerGrab<AquaWM> for ViewGrab {
         &mut self,
         data: &mut AquaWM,
         handle: &mut PointerInnerHandle<'_, AquaWM>,
-        focus: Option<(WlSurface, Point<f64, Logical>)>,
+        focus: Option<(PointerFocus, Point<f64, Logical>)>,
         event: &RelativeMotionEvent,
     ) {
         handle.relative_motion(data, focus, event);

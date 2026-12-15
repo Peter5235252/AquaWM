@@ -84,7 +84,7 @@ fn test_gbm_bo_fd_for_plane() {
     };
 
     let has_gbm_bo_get_fd_for_plane = cc::Build::new()
-        .file("test_gbm_bo_get_fd_for_plane.c")
+        .file(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test_gbm_bo_get_fd_for_plane.c"))
         .includes(gbm.include_paths)
         .warnings_into_errors(true)
         .cargo_metadata(false)
@@ -112,7 +112,7 @@ fn test_gbm_bo_create_with_modifiers2() {
     };
 
     let has_gbm_bo_create_with_modifiers2 = cc::Build::new()
-        .file("test_gbm_bo_create_with_modifiers2.c")
+        .file(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test_gbm_bo_create_with_modifiers2.c"))
         .includes(gbm.include_paths)
         .warnings_into_errors(true)
         .cargo_metadata(false)
