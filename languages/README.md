@@ -94,5 +94,8 @@ directory tree hot-reloads immediately:
   compositor's stderr if a build fails; the old config stays active until the
   fixed source saves.
 
-All provided examples were tested end-to-end against `aquawm-configd`: initial
-apply, source edit, rebuild where needed, and live re-apply to the compositor.
+The C, C++, Rust, Zig, Go, Java, Python, JavaScript, TypeScript, Perl, Lua,
+Bash and Fish examples were tested end-to-end against `aquawm-configd`:
+initial apply, source edit, rebuild where needed, and live re-apply to the
+compositor. The Ruby and PHP examples use the same stdlib-only Unix socket
+protocol and reload identically once their runtime is installed.
