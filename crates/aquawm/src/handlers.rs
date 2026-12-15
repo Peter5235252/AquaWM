@@ -596,6 +596,7 @@ impl XdgShellHandler for AquaWM {
         };
         let (x, y) = (self.views[idx].x, self.views[idx].y);
         let grab = crate::grabs::ViewGrab {
+            last_location: start_data.location,
             start_data,
             view_id,
             mode: crate::grabs::GrabMode::Move {
@@ -669,6 +670,7 @@ impl XdgShellHandler for AquaWM {
             mask |= crate::grabs::EDGE_RIGHT;
         }
         let grab = crate::grabs::ViewGrab {
+            last_location: start_data.location,
             start_data,
             view_id,
             mode: crate::grabs::GrabMode::Resize {

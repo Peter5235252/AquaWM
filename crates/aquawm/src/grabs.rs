@@ -36,6 +36,7 @@ pub struct ViewGrab {
     pub start_data: PointerGrabStartData<AquaWM>,
     pub view_id: u64,
     pub mode: GrabMode,
+    pub last_location: Point<f64, Logical>,
 }
 
 impl PointerGrab<AquaWM> for ViewGrab {
@@ -47,6 +48,7 @@ impl PointerGrab<AquaWM> for ViewGrab {
         event: &MotionEvent,
     ) {
         handle.motion(data, None, event);
+        self.last_location = event.location;
         let delta = event.location - self.start_data.location;
         match self.mode {
             GrabMode::Move { orig_x, orig_y, .. } => {
@@ -116,12 +118,20 @@ impl PointerGrab<AquaWM> for ViewGrab {
     ) {
         handle.button(data, event);
         if !handle.current_pressed().contains(&self.start_data.button) {
-            let finished_move_from_tiled = match self.mode {
+            let start_tiled = match self.mode {
                 GrabMode::Move { start_tiled, .. } => start_tiled,
                 GrabMode::Resize { .. } => false,
             };
+            // A click/release without real pointer travel on a tiled window
+            // keeps it tiled; dragging it away detaches it as a floating
+            // window at the dropped location.
+            let moved = {
+                let dx = self.last_location.x - self.start_data.location.x;
+                let dy = self.last_location.y - self.start_data.location.y;
+                dx * dx + dy * dy > 16.0
+            };
             handle.unset_grab(self, data, event.serial, event.time, true);
-            if finished_move_from_tiled {
+            if start_tiled && !moved {
                 data.dock_view(self.view_id);
             }
         }

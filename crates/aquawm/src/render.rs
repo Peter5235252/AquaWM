@@ -1100,9 +1100,13 @@ pub fn build_output_elements(
             }
         }
 
+        // Follow Space's z-order (back-to-front) so rounded rendering matches
+        // hit-testing and focus stacking for overlapping floating/maximized
+        // windows.
         let active_views: Vec<(u64, i32, i32, i32, i32, f32)> = state
-            .views
-            .iter()
+            .space
+            .elements()
+            .filter_map(|window| state.views.iter().find(|v| &v.window == window))
             .filter(|v| {
                 state.is_view_on_active(v)
                     && v.window.alive()

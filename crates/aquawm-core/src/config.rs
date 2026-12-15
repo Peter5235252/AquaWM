@@ -18,8 +18,8 @@ pub const MOD_ALT: u32 = 1 << 2;
 pub const MOD_SUPER: u32 = 1 << 3;
 
 /// Fixed output mode from config: matched by connector name.
-/// Zero width/height keeps the preferred mode; zero refresh keeps the
-/// preferred rate.
+/// Zero width/height keeps the native (highest supported) resolution; zero
+/// refresh keeps the highest supported refresh rate at that resolution.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct OutputMode {

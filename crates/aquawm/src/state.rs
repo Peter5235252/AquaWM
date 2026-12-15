@@ -193,6 +193,10 @@ pub struct ViewEntry {
     pub w: i32,
     pub h: i32,
     pub configured_size: Option<(i32, i32)>,
+    /// Last geometry pushed to the X11 window/frame (position changes matter).
+    pub configured_x11_rect: Option<(i32, i32, i32, i32)>,
+    /// Geometry to restore when leaving maximized/fullscreen.
+    pub restore_geometry: Option<(i32, i32, i32, i32)>,
     pub rules_applied: bool,
     pub mapped_in_space: bool,
     pub render_x: f32,
@@ -872,11 +876,11 @@ impl AquaWM {
     pub fn configure_view(&mut self, idx: usize, w: i32, h: i32) {
         let w = w.max(1);
         let h = h.max(1);
-        if self.views[idx].configured_size == Some((w, h)) {
-            return;
-        }
-        self.views[idx].configured_size = Some((w, h));
         if let Some(toplevel) = self.view_toplevel(idx) {
+            if self.views[idx].configured_size == Some((w, h)) {
+                return;
+            }
+            self.views[idx].configured_size = Some((w, h));
             toplevel.with_pending_state(|state| {
                 state.size = Some(Size::from((w, h)));
             });
@@ -886,6 +890,12 @@ impl AquaWM {
         } else if let Some(x11) = self.views[idx].window.x11_surface().cloned() {
             let x = self.views[idx].x;
             let y = self.views[idx].y;
+            let geometry = (x, y, w, h);
+            if self.views[idx].configured_x11_rect == Some(geometry) {
+                return;
+            }
+            self.views[idx].configured_size = Some((w, h));
+            self.views[idx].configured_x11_rect = Some(geometry);
             let rect = smithay::utils::Rectangle::new((x, y).into(), (w, h).into());
             if let Err(e) = x11.configure(Some(rect)) {
                 debug!("x11 configure failed: {e}");
@@ -930,6 +940,29 @@ impl AquaWM {
         v.y = y;
     }
 
+    /// Update a view's tile geometry. Size changes snap immediately so two
+    /// adjacent tiles never overlap or leave transient holes while animating
+    /// their positions; pure moves still animate.
+    fn set_view_geometry(&mut self, idx: usize, x: i32, y: i32, w: i32, h: i32) {
+        let w = w.max(1);
+        let h = h.max(1);
+        let size_changed = self.views[idx].w != w || self.views[idx].h != h;
+        if size_changed {
+            let v = &mut self.views[idx];
+            v.x = x;
+            v.y = y;
+            v.w = w;
+            v.h = h;
+            v.render_x = x as f32;
+            v.render_y = y as f32;
+            v.anim = None;
+        } else {
+            self.set_view_target(idx, x, y);
+            self.views[idx].w = w;
+            self.views[idx].h = h;
+        }
+    }
+
     fn start_open_fade(&mut self, idx: usize) {
         let enabled = self.config.animations.enabled
             && self.config.animations.window_fade
@@ -965,12 +998,7 @@ impl AquaWM {
         let inactive_opacity = self.config.effects.inactive_opacity.clamp(0.1, 1.0);
         let mut ghosts: Vec<ClosingGhost> = Vec::new();
         for v in &mut self.views {
-            if v.workspace != prev
-                || v.sticky
-                || v.fullscreen
-                || !v.window.alive()
-                || !v.mapped_in_space
-            {
+            if v.workspace != prev || v.sticky || v.fullscreen || !v.window.alive() {
                 continue;
             }
             let Some(frame) = v.last_frame.take() else {
@@ -1278,18 +1306,22 @@ impl AquaWM {
             self.unmap_view(idx);
         }
 
-        // Fullscreen view covers the whole output on top of bars/layers.
-        if let Some(idx) = self
-            .views
-            .iter()
-            .position(|v| (v.workspace == active || v.sticky) && v.fullscreen && v.window.alive())
-        {
-            self.set_view_target(idx, full_output.x, full_output.y);
-            self.views[idx].w = full_output.w;
-            self.views[idx].h = full_output.h;
-            self.configure_view(idx, full_output.w, full_output.h);
-            self.place_view(idx);
-            return;
+        // Stable stacking layers: tiled < floating < maximized < fullscreen <
+        // unmanaged override-redirect surfaces. Focus changes raise within a
+        // layer without ever putting tiles above a maximized/fullscreen window.
+        for v in &self.views {
+            let z = if v.unmanaged {
+                50
+            } else if v.fullscreen {
+                40
+            } else if v.maximized {
+                30
+            } else if v.floating {
+                20
+            } else {
+                10
+            };
+            v.window.override_z_index(z);
         }
 
         let gaps = self.config.gaps.max(0);
@@ -1328,9 +1360,7 @@ impl AquaWM {
             };
             for (idx, b) in tiled.iter().copied().zip(boxes) {
                 let tile = tiling::apply_tile_gaps(b, work, gaps);
-                self.set_view_target(idx, tile.x, tile.y);
-                self.views[idx].w = tile.w;
-                self.views[idx].h = tile.h;
+                self.set_view_geometry(idx, tile.x, tile.y, tile.w, tile.h);
                 self.configure_view(idx, tile.w, tile.h);
                 self.place_view(idx);
             }
@@ -1352,11 +1382,11 @@ impl AquaWM {
             .collect();
         for idx in floating {
             if self.views[idx].w <= 0 || self.views[idx].h <= 0 {
-                self.views[idx].w = 640.min(area.w.max(1));
-                self.views[idx].h = 480.min(area.h.max(1));
-                let fx = area.x + (area.w - self.views[idx].w) / 2;
-                let fy = area.y + (area.h - self.views[idx].h) / 2;
-                self.set_view_target(idx, fx, fy);
+                let w = 640.min(area.w.max(1));
+                let h = 480.min(area.h.max(1));
+                let fx = area.x + (area.w - w) / 2;
+                let fy = area.y + (area.h - h) / 2;
+                self.set_view_geometry(idx, fx, fy, w, h);
             }
             let w = self.views[idx].w;
             let h = self.views[idx].h;
@@ -1379,13 +1409,33 @@ impl AquaWM {
             .map(|(i, _)| i)
             .collect();
         for idx in maximized {
-            self.set_view_target(idx, area.x, area.y);
-            self.views[idx].w = area.w;
-            self.views[idx].h = area.h;
+            self.set_view_geometry(idx, area.x, area.y, area.w, area.h);
             self.configure_view(idx, area.w, area.h);
             self.place_view(idx);
-            let window = self.views[idx].window.clone();
-            self.space.raise_element(&window, false);
+        }
+
+        // Fullscreen view covers the whole output above all layers. Other
+        // active views still get arranged underneath so opening a window while
+        // fullscreen never leaves stale/unmapped geometry behind it.
+        let fullscreen_idx = self
+            .views
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| {
+                v.window.alive() && self.is_view_on_active(v) && v.fullscreen && !v.unmanaged
+            })
+            .max_by_key(|(idx, v)| (self.focused == Some(v.id), *idx))
+            .map(|(idx, _)| idx);
+        if let Some(idx) = fullscreen_idx {
+            self.set_view_geometry(
+                idx,
+                full_output.x,
+                full_output.y,
+                full_output.w,
+                full_output.h,
+            );
+            self.configure_view(idx, full_output.w, full_output.h);
+            self.place_view(idx);
         }
 
         // Keep focus valid if the focused view was destroyed/hidden.
@@ -1397,6 +1447,22 @@ impl AquaWM {
             if !still_visible {
                 self.focused = None;
             }
+        }
+
+        // Re-stack mapped windows deterministically by z-layer, then put the
+        // focused window on top within its own layer.
+        for idx in 0..self.views.len() {
+            if self.views[idx].mapped_in_space && self.views[idx].window.alive() {
+                let window = self.views[idx].window.clone();
+                self.space.raise_element(&window, false);
+            }
+        }
+        if let Some(focused) = self.focused
+            && let Some(idx) = self.view_index_by_id(focused)
+            && self.views[idx].mapped_in_space
+        {
+            let window = self.views[idx].window.clone();
+            self.space.raise_element(&window, false);
         }
     }
 
@@ -1929,10 +1995,9 @@ impl AquaWM {
             }
             Action::ToggleMaximized => {
                 if let Some(idx) = self.focused_view_index() {
-                    self.views[idx].maximized = !self.views[idx].maximized;
                     let id = self.views[idx].id;
-                    self.arrange();
-                    self.focus_view(Some(id));
+                    let maximized = !self.views[idx].maximized;
+                    self.set_view_maximized_by_id(id, maximized);
                 }
                 Ok(())
             }
@@ -2116,6 +2181,8 @@ impl AquaWM {
             w: geometry.size.w.max(1),
             h: geometry.size.h.max(1),
             configured_size: None,
+            configured_x11_rect: None,
+            restore_geometry: None,
             rules_applied: false,
             mapped_in_space: false,
             render_x: geometry.loc.x as f32,
@@ -2212,6 +2279,7 @@ impl AquaWM {
             let window = self.views[idx].window.clone();
             self.space.map_element(window, (nx, ny), false);
             self.views[idx].configured_size = Some((nw, nh));
+            self.views[idx].configured_x11_rect = Some((nx, ny, nw, nh));
             let rect = smithay::utils::Rectangle::new((nx, ny).into(), (nw, nh).into());
             let _ = surface.configure(Some(rect));
         } else {
@@ -2288,6 +2356,7 @@ impl AquaWM {
             start_data,
             view_id,
             mode,
+            last_location: location,
         };
         if let Some(pointer) = self.seat.get_pointer() {
             pointer.set_grab(self, grab, serial, smithay::input::pointer::Focus::Clear);
@@ -2327,6 +2396,8 @@ impl AquaWM {
             w: 0,
             h: 0,
             configured_size: None,
+            configured_x11_rect: None,
+            restore_geometry: None,
             rules_applied: false,
             mapped_in_space: false,
             render_x: 0.0,
@@ -2444,12 +2515,18 @@ impl AquaWM {
         if let Some(ws) = out.workspace {
             self.views[idx].workspace = ws;
         }
-        if let Some(f) = out.fullscreen {
-            self.views[idx].fullscreen = f;
+        let old_fullscreen = self.views[idx].fullscreen;
+        let old_maximized = self.views[idx].maximized;
+        let new_fullscreen = out.fullscreen.unwrap_or(old_fullscreen);
+        let new_maximized = out.maximized.unwrap_or(old_maximized);
+        if !old_fullscreen && !old_maximized && (new_fullscreen || new_maximized) {
+            self.save_geometry_before_special(idx);
         }
-        if let Some(m) = out.maximized {
-            self.views[idx].maximized = m;
+        if !new_fullscreen && !new_maximized && (old_fullscreen || old_maximized) {
+            self.restore_special_geometry(idx);
         }
+        self.views[idx].fullscreen = new_fullscreen;
+        self.views[idx].maximized = new_maximized;
         if let Some(s) = out.sticky {
             self.views[idx].sticky = s;
         }
@@ -2482,16 +2559,34 @@ impl AquaWM {
         {
             self.views[idx].workspace = ws;
         }
-        if old.fullscreen != new.fullscreen {
-            self.views[idx].fullscreen = new.fullscreen.unwrap_or(false);
+        let old_fullscreen = self.views[idx].fullscreen;
+        let old_maximized = self.views[idx].maximized;
+        let new_fullscreen = if old.fullscreen != new.fullscreen {
+            new.fullscreen.unwrap_or(false)
+        } else {
+            old_fullscreen
+        };
+        let new_maximized = if old.maximized != new.maximized {
+            new.maximized.unwrap_or(false)
+        } else {
+            old_maximized
+        };
+        if !old_fullscreen && !old_maximized && (new_fullscreen || new_maximized) {
+            self.save_geometry_before_special(idx);
+        }
+        if !new_fullscreen && !new_maximized && (old_fullscreen || old_maximized) {
+            self.restore_special_geometry(idx);
+        }
+        if old_fullscreen != new_fullscreen {
+            self.views[idx].fullscreen = new_fullscreen;
             if let Some(x11) = self.views[idx].window.x11_surface().cloned() {
-                let _ = x11.set_fullscreen(self.views[idx].fullscreen);
+                let _ = x11.set_fullscreen(new_fullscreen);
             }
         }
-        if old.maximized != new.maximized {
-            self.views[idx].maximized = new.maximized.unwrap_or(false);
+        if old_maximized != new_maximized {
+            self.views[idx].maximized = new_maximized;
             if let Some(x11) = self.views[idx].window.x11_surface().cloned() {
-                let _ = x11.set_maximized(self.views[idx].maximized);
+                let _ = x11.set_maximized(new_maximized);
             }
         }
         if old.sticky != new.sticky {
@@ -2727,6 +2822,8 @@ impl AquaWM {
         self.views[idx].anim = None;
         let window = self.views[idx].window.clone();
         self.space.map_element(window, (x, y), false);
+        let (w, h) = (self.views[idx].w.max(1), self.views[idx].h.max(1));
+        self.configure_view(idx, w, h);
     }
 
     pub fn resize_view_to(&mut self, id: u64, x: i32, y: i32, w: i32, h: i32) {
@@ -2806,6 +2903,7 @@ impl AquaWM {
             start_data,
             view_id,
             mode,
+            last_location: location,
         };
         if let Some(pointer) = self.seat.get_pointer() {
             pointer.set_grab(self, grab, serial, smithay::input::pointer::Focus::Clear);
@@ -2875,11 +2973,39 @@ impl AquaWM {
         }
     }
 
+    fn save_geometry_before_special(&mut self, idx: usize) {
+        let v = &mut self.views[idx];
+        if !v.unmanaged && v.w > 0 && v.h > 0 && v.restore_geometry.is_none() {
+            v.restore_geometry = Some((v.x, v.y, v.w, v.h));
+        }
+    }
+
+    fn restore_special_geometry(&mut self, idx: usize) {
+        if let Some((x, y, w, h)) = self.views[idx].restore_geometry.take() {
+            let v = &mut self.views[idx];
+            v.x = x;
+            v.y = y;
+            v.w = w;
+            v.h = h;
+            v.render_x = x as f32;
+            v.render_y = y as f32;
+            v.anim = None;
+        }
+    }
+
     pub fn set_view_fullscreen_by_id(&mut self, id: u64, fullscreen: bool) {
         let Some(idx) = self.view_index_by_id(id) else {
             return;
         };
+        let old_fullscreen = self.views[idx].fullscreen;
+        let old_maximized = self.views[idx].maximized;
+        if fullscreen && !old_fullscreen && !old_maximized {
+            self.save_geometry_before_special(idx);
+        }
         self.views[idx].fullscreen = fullscreen;
+        if !fullscreen && !self.views[idx].maximized {
+            self.restore_special_geometry(idx);
+        }
         self.sync_xdg_states(idx);
         if let Some(x11) = self.views[idx].window.x11_surface().cloned() {
             if let Err(e) = x11.set_fullscreen(fullscreen) {
@@ -2894,7 +3020,15 @@ impl AquaWM {
         let Some(idx) = self.view_index_by_id(id) else {
             return;
         };
+        let old_maximized = self.views[idx].maximized;
+        let old_fullscreen = self.views[idx].fullscreen;
+        if maximized && !old_maximized && !old_fullscreen {
+            self.save_geometry_before_special(idx);
+        }
         self.views[idx].maximized = maximized;
+        if !maximized && !self.views[idx].fullscreen {
+            self.restore_special_geometry(idx);
+        }
         self.sync_xdg_states(idx);
         if let Some(x11) = self.views[idx].window.x11_surface().cloned() {
             if let Err(e) = x11.set_maximized(maximized) {

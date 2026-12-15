@@ -21,7 +21,7 @@ use smithay::backend::session::{Event as SessionEvent, Session};
 use smithay::backend::udev::{UdevBackend, UdevEvent};
 use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
 use smithay::reexports::calloop::EventLoop;
-use smithay::reexports::drm::control::{Device as _, ModeTypeFlags, connector, crtc};
+use smithay::reexports::drm::control::{Device as _, ModeFlags, ModeTypeFlags, connector, crtc};
 use smithay::reexports::input::{DeviceCapability, Libinput};
 use smithay::reexports::rustix::fs::OFlags;
 use smithay::utils::{DeviceFd, IsAlive, Logical, Size, Transform};
@@ -41,12 +41,53 @@ pub struct ModeInfo {
     pub height: i32,
     pub refresh_mhz: i32,
     pub preferred: bool,
+    pub interlaced: bool,
+}
+
+/// Fastest mode preference key: highest resolution, progressive over
+/// interlaced, highest refresh, then driver-preferred as a tie-breaker.
+fn mode_rank(mode: &ModeInfo) -> (i64, i32, i32, bool, i32, bool) {
+    (
+        mode.width as i64 * mode.height as i64,
+        mode.width,
+        mode.height,
+        !mode.interlaced,
+        mode.refresh_mhz,
+        mode.preferred,
+    )
+}
+
+/// Native mode: highest supported resolution and refresh rate.
+fn native_mode_index(modes: &[ModeInfo]) -> usize {
+    modes
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, mode)| mode_rank(mode))
+        .map(|(idx, _)| idx)
+        .unwrap_or(0)
+}
+
+/// Compute refresh rate in millihertz. The driver-provided `vrefresh` field is
+/// an integer; derive the rate from the pixel clock and totals when possible
+/// so fractional rates (59.94, 119.88, ...) and 144 Hz are distinguished.
+fn mode_refresh_mhz(mode: &smithay::reexports::drm::control::Mode) -> i32 {
+    let (_, _, htotal) = mode.hsync();
+    let (_, _, vtotal) = mode.vsync();
+    if htotal > 0 && vtotal > 0 {
+        let hz = mode.clock() as f64 * 1_000_000.0 / (htotal as f64 * vtotal as f64);
+        if hz.is_finite() && hz > 0.0 {
+            return hz.round() as i32;
+        }
+    }
+    (mode.vrefresh() as i32) * 1000
 }
 
 /// Choose a driver-listed mode for `connector` from the config's `outputs`
-/// list (exact name wins, empty name is a wildcard). Omitted/zero fields
-/// fall back to the preferred mode; an unknown mode falls back to preferred
-/// (custom synthetic modes are avoided for driver compatibility).
+/// list (exact name wins, empty name is a wildcard). With no matching config
+/// entry, AquaWM defaults to the monitor's native mode: highest supported
+/// resolution and highest refresh rate. Omitted width/height keep that native
+/// resolution; omitted refresh picks the highest refresh at that resolution.
+/// Unknown configured modes fall back to native instead of synthesizing modes.
 pub fn choose_mode_index(
     modes: &[ModeInfo],
     outputs: &[aquawm_core::config::OutputMode],
@@ -55,8 +96,7 @@ pub fn choose_mode_index(
     if modes.is_empty() {
         return 0;
     }
-    let preferred_idx = modes.iter().position(|m| m.preferred).unwrap_or(0);
-    let preferred = modes[preferred_idx];
+    let native_idx = native_mode_index(modes);
     let mut exact = None;
     let mut wildcard = None;
     for out in outputs {
@@ -70,37 +110,51 @@ pub fn choose_mode_index(
         }
     }
     let Some(cfg) = exact.or(wildcard) else {
-        return preferred_idx;
+        return native_idx;
     };
     let width = if cfg.width > 0 {
         cfg.width
     } else {
-        preferred.width
+        modes[native_idx].width
     };
     let height = if cfg.height > 0 {
         cfg.height
     } else {
-        preferred.height
+        modes[native_idx].height
     };
-    let refresh = if cfg.refresh > 0.0 {
-        (cfg.refresh * 1000.0).round() as i32
-    } else {
-        preferred.refresh_mhz
-    };
-    let mut best: Option<(i32, usize)> = None;
-    for (i, mode) in modes.iter().enumerate() {
-        if mode.width != width || mode.height != height {
-            continue;
-        }
-        let diff = (mode.refresh_mhz - refresh).abs();
-        if diff > 500 {
-            continue;
-        }
-        if best.map(|(bd, _)| diff < bd).unwrap_or(true) {
-            best = Some((diff, i));
+    let candidates: Vec<usize> = modes
+        .iter()
+        .enumerate()
+        .filter(|(_, mode)| mode.width == width && mode.height == height)
+        .map(|(idx, _)| idx)
+        .collect();
+    if candidates.is_empty() {
+        return native_idx;
+    }
+    if cfg.refresh > 0.0 {
+        let target = (cfg.refresh * 1000.0).round() as i32;
+        if let Some((_, idx)) = candidates
+            .iter()
+            .filter_map(|&idx| {
+                let mode = &modes[idx];
+                let diff = (mode.refresh_mhz - target).abs();
+                (diff <= 500).then_some((diff, idx))
+            })
+            .min_by_key(|&(diff, idx)| {
+                let mode = &modes[idx];
+                (diff, mode.interlaced, !mode.preferred)
+            })
+        {
+            return idx;
         }
     }
-    best.map(|(_, i)| i).unwrap_or(preferred_idx)
+    candidates
+        .into_iter()
+        .max_by_key(|&idx| {
+            let mode = &modes[idx];
+            (!mode.interlaced, mode.refresh_mhz, mode.preferred)
+        })
+        .unwrap_or(native_idx)
 }
 
 pub struct HardwareBackend {
@@ -126,7 +180,7 @@ fn wl_mode_from_drm(mode: &smithay::reexports::drm::control::Mode) -> Mode {
     let (w, h) = mode.size();
     Mode {
         size: (w as i32, h as i32).into(),
-        refresh: (mode.vrefresh() as i32) * 1000,
+        refresh: mode_refresh_mhz(mode),
     }
 }
 
@@ -378,8 +432,9 @@ fn create_and_store_hardware(
             ModeInfo {
                 width: w as i32,
                 height: h as i32,
-                refresh_mhz: (m.vrefresh() as i32) * 1000,
+                refresh_mhz: mode_refresh_mhz(m),
                 preferred: m.mode_type().contains(ModeTypeFlags::PREFERRED),
+                interlaced: m.flags().contains(ModeFlags::INTERLACE),
             }
         })
         .collect();
@@ -456,6 +511,7 @@ fn create_and_store_hardware(
     data.sync_output_scale();
     data.arrange();
 
+    let applied_mode = mode_infos[mode_id];
     data.hardware = Some(HardwareBackend {
         session: session.clone(),
         renderer,
@@ -465,12 +521,7 @@ fn create_and_store_hardware(
         connector_name: name,
         drm_modes: mode_list,
         mode_infos,
-        applied_mode: ModeInfo {
-            width: wl_mode.size.w,
-            height: wl_mode.size.h,
-            refresh_mhz: wl_mode.refresh,
-            preferred: false,
-        },
+        applied_mode,
         vrr: false,
         paused: false,
         fd: gamma_fd,
@@ -552,7 +603,6 @@ pub fn sync_output_mode(data: &mut CalloopData) {
                 "output {}: mode {}x{}@{} mHz rejected: {e}",
                 hw.connector_name, desired.width, desired.height, desired.refresh_mhz
             );
-            hw.applied_mode = desired;
         }
     }
 }
@@ -713,43 +763,55 @@ mod tests {
     use aquawm_core::config::OutputMode;
 
     #[test]
-    fn mode_choice_prefers_config_and_falls_back() {
+    fn mode_choice_prefers_native_and_honors_config() {
         let modes = [
             ModeInfo {
                 width: 1920,
                 height: 1080,
                 refresh_mhz: 60_000,
                 preferred: true,
-            },
-            ModeInfo {
-                width: 2560,
-                height: 1440,
-                refresh_mhz: 144_000,
-                preferred: false,
+                interlaced: false,
             },
             ModeInfo {
                 width: 2560,
                 height: 1440,
                 refresh_mhz: 60_000,
                 preferred: false,
+                interlaced: false,
+            },
+            ModeInfo {
+                width: 2560,
+                height: 1440,
+                refresh_mhz: 144_000,
+                preferred: false,
+                interlaced: false,
             },
         ];
-        // No config -> preferred.
-        assert_eq!(choose_mode_index(&modes, &[], "DP-1"), 0);
+        // No config -> native (highest resolution, highest refresh).
+        assert_eq!(choose_mode_index(&modes, &[], "DP-1"), 2);
         // Exact connector match with resolution + refresh.
         let cfg = [OutputMode {
             name: "DP-1".into(),
-            width: 2560,
-            height: 1440,
-            refresh: 144.0,
+            width: 1920,
+            height: 1080,
+            refresh: 60.0,
             scale: 0.0,
         }];
-        assert_eq!(choose_mode_index(&modes, &cfg, "DP-1"), 1);
-        // Omitted refresh picks the closest (60 Hz exact here): both match w/h, closest to preferred refresh.
+        assert_eq!(choose_mode_index(&modes, &cfg, "DP-1"), 0);
+        // Omitted refresh picks the highest refresh at that resolution.
         let cfg = [OutputMode {
             name: "DP-1".into(),
             width: 2560,
             height: 1440,
+            refresh: 0.0,
+            scale: 0.0,
+        }];
+        assert_eq!(choose_mode_index(&modes, &cfg, "DP-1"), 2);
+        // Zero width/height/refresh keeps native mode.
+        let cfg = [OutputMode {
+            name: "DP-1".into(),
+            width: 0,
+            height: 0,
             refresh: 0.0,
             scale: 0.0,
         }];
@@ -762,7 +824,7 @@ mod tests {
             refresh: 143.9,
             scale: 0.0,
         }];
-        assert_eq!(choose_mode_index(&modes, &cfg, "HDMI-A-1"), 1);
+        assert_eq!(choose_mode_index(&modes, &cfg, "HDMI-A-1"), 2);
         // Exact match wins over wildcard regardless of order.
         let cfg = [
             OutputMode {
@@ -781,7 +843,7 @@ mod tests {
             },
         ];
         assert_eq!(choose_mode_index(&modes, &cfg, "DP-1"), 0);
-        // Unknown/tiny mode falls back to preferred instead of synthesizing.
+        // Unknown/tiny mode falls back to native instead of synthesizing.
         let cfg = [OutputMode {
             name: "DP-1".into(),
             width: 800,
@@ -789,6 +851,34 @@ mod tests {
             refresh: 60.0,
             scale: 0.0,
         }];
-        assert_eq!(choose_mode_index(&modes, &cfg, "DP-1"), 0);
+        assert_eq!(choose_mode_index(&modes, &cfg, "DP-1"), 2);
+    }
+
+    #[test]
+    fn native_mode_prefers_progressive_and_highest_refresh() {
+        let modes = [
+            ModeInfo {
+                width: 1920,
+                height: 1080,
+                refresh_mhz: 60_000,
+                preferred: true,
+                interlaced: false,
+            },
+            ModeInfo {
+                width: 1920,
+                height: 1080,
+                refresh_mhz: 144_000,
+                preferred: false,
+                interlaced: false,
+            },
+            ModeInfo {
+                width: 1920,
+                height: 1080,
+                refresh_mhz: 240_000,
+                preferred: false,
+                interlaced: true,
+            },
+        ];
+        assert_eq!(choose_mode_index(&modes, &[], "DP-1"), 1);
     }
 }

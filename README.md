@@ -83,9 +83,10 @@ configuration protocol, plus a built-in effects/decorations pipeline.
     close fade from the last rendered frame, direction-aware workspace-switch
     slide/fade with previous-workspace frame ghosts, and focus-border color
     transitions; curves `linear`, `ease-out`, `ease-in-out` and `spring`;
-  - outputs and lifecycle: DRM fixed modes from `config.outputs` (listed modes
-    preferred, exact connector name then wildcard, omitted fields fall back to
-    preferred; unknown modes fall back to preferred), per-output scale factor
+  - outputs and lifecycle: DRM modes from `config.outputs` (exact connector
+    name then wildcard, omitted fields default to the monitor's native mode:
+    highest supported resolution and highest refresh rate; unknown modes fall
+    back to native), per-output scale factor
     (`outputs[].scale`, 0.5..=4.0 including fractional values) with layout in
     logical coordinates and physical-pixel render targets/offscreen effects,
     window textures, cursors and screen capture, fractional-scale propagation
@@ -191,8 +192,9 @@ NixOS: `nix develop`, `nix build`, or import `nixosModules.aquawm` and set
 - Hardware udev/DRM backend has not been runtime-verified on a TTY/KMS
   session from inside a running desktop session; it needs a manual bare-metal
   test. It handles one GPU/output at a time, ignores hotplugged outputs, and
-  falls back to the preferred driver-listed mode when a configured mode is
-  not offered by the driver (it never synthesizes custom modes).
+  falls back to the native (highest resolution/refresh) driver-listed mode
+  when a configured mode is not offered by the driver (it never synthesizes
+  custom modes).
 - XWayland is spawned eagerly at startup (idle until an X11 client connects)
   unless `--no-xwayland` is passed; true lazy spawn on first X connection is
   not implemented.
