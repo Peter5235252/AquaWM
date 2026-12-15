@@ -33,9 +33,12 @@ pub fn init_winit(
         .output
         .create_global::<crate::state::AquaWM>(&state.display_handle);
     state.output.set_preferred(mode);
+    // The winit/EGL window surface presents with an inverted Y axis; the
+    // output transform compensates so logical compositor coordinates render
+    // upright (same convention as Smithay's anvil/smallvil winit backends).
     state
         .output
-        .change_current_state(Some(mode), Some(Transform::Normal), None, None);
+        .change_current_state(Some(mode), Some(Transform::Flipped180), None, None);
     state.space.map_output(&state.output, (0, 0));
     state.arrange();
     let mut damage_tracker = OutputDamageTracker::from_output(&state.output);

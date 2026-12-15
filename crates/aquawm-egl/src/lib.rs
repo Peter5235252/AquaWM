@@ -134,3 +134,23 @@ impl<State: 'static> AsFd for WaylandSource<State> {
         self.display.as_fd()
     }
 }
+
+/// Bind the default framebuffer after offscreen rendering.
+///
+/// Smithay's `GlesTarget` for a texture target leaves its FBO bound when the
+/// target is dropped, and only queues the FBO for deletion. On some GLES
+/// drivers (notably Mesa on Wayland) sampling that texture in the same frame
+/// fails unless the default framebuffer is explicitly re-bound before the
+/// next target is made current. This helper performs that reset while the
+/// renderer's EGL context is current.
+#[allow(unsafe_code)]
+pub fn reset_framebuffer(renderer: &mut GlesRenderer) -> Result<(), GlesError> {
+    renderer.with_context(|gl| {
+        // SAFETY: `with_context` makes the renderer's EGL context current.
+        unsafe {
+            use smithay::backend::renderer::gles::ffi;
+            gl.BindFramebuffer(ffi::FRAMEBUFFER, 0);
+        }
+    })?;
+    Ok(())
+}

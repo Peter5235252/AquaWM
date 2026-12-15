@@ -92,10 +92,11 @@ void main() {
     float r = min(radius, min(half_size.x, half_size.y));
     vec2 q = abs(p - half_size) - (half_size - vec2(r));
     float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
-    float outer = smoothstep(0.5, -0.5, d);
-    float inner = smoothstep(0.5, -0.5, d + border);
-    float ring = outer - inner;
-    gl_FragColor = vec4(color.rgb, color.a * ring) * alpha;
+    float outer = 1.0 - smoothstep(-0.5, 0.5, d);
+    float inner = 1.0 - smoothstep(-0.5, 0.5, d + border);
+    float ring = clamp(outer - inner, 0.0, 1.0);
+    float a = color.a * ring * alpha;
+    gl_FragColor = vec4(color.rgb * a, a);
 }
 "#;
 
@@ -318,7 +319,7 @@ fn render_elements_to_texture<E: RenderElement<GlesRenderer>>(
     let buf_size = Size::<i32, BufferCoord>::from((size.w, size.h));
     let mut texture = renderer.create_buffer(Fourcc::Abgr8888, buf_size)?;
     let full = Rectangle::from_size(size);
-    {
+    let res = (|| -> Result<(), GlesError> {
         let mut target = renderer.bind(&mut texture)?;
         let mut frame = renderer.render(&mut target, size, Transform::Normal)?;
         frame.clear(
@@ -330,7 +331,13 @@ fn render_elements_to_texture<E: RenderElement<GlesRenderer>>(
             let dst = el.geometry(Scale::from(1.0));
             RenderElement::<GlesRenderer>::draw(el, &mut frame, src, dst, &[full], &[])?;
         }
-    }
+        Ok(())
+    })();
+    // Dropping the offscreen target leaves its FBO bound; restore the default
+    // framebuffer so the resulting texture can be sampled by the output pass.
+    let reset = aquawm_egl::reset_framebuffer(renderer);
+    res?;
+    reset?;
     Ok(texture)
 }
 
@@ -353,7 +360,7 @@ fn blur_texture(
     ];
     for _ in 0..passes.max(1) {
         let mut next = renderer.create_buffer(Fourcc::Abgr8888, buf_size)?;
-        {
+        let res = (|| -> Result<(), GlesError> {
             let mut target = renderer.bind(&mut next)?;
             let mut frame = renderer.render(&mut target, size, Transform::Normal)?;
             frame.clear(Color32F::new(0.0, 0.0, 0.0, 0.0), &[full])?;
@@ -368,7 +375,11 @@ fn blur_texture(
                 Some(program),
                 &uniforms,
             )?;
-        }
+            Ok(())
+        })();
+        let reset = aquawm_egl::reset_framebuffer(renderer);
+        res?;
+        reset?;
         current = next;
     }
     Ok(current)
@@ -641,11 +652,16 @@ pub fn build_output_elements(
                     continue;
                 };
                 let window = state.views[idx].window.clone();
+                // Match Space's placement: the surface-tree origin is offset by
+                // the window geometry location (e.g. client-side decoration
+                // margins), so align the slot origin to the window geometry.
+                let geo = window.geometry();
+                let origin = Point::<i32, Physical>::from((-geo.loc.x, -geo.loc.y));
                 let win_elems: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
                     AsRenderElements::render_elements(
                         &window,
                         renderer,
-                        Point::<i32, Physical>::from((0, 0)),
+                        origin,
                         Scale::from(1.0),
                         1.0,
                     );
@@ -829,5 +845,8 @@ pub fn build_output_elements(
         }
     }
 
+    // Smithay's damage tracker expects render elements in front-to-back
+    // order and draws them in reverse; we built the list back-to-front.
+    elements.reverse();
     elements
 }
