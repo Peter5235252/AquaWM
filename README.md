@@ -4,7 +4,9 @@ AquaWM is a memory-safe tiling Wayland compositor written in **Rust** on
 [Smithay](https://github.com/Smithay/smithay). It is a complete port of the
 original **C++** AquaWM codebase built on **wlroots**, replacing wlroots with
 Smithay and embedded Lua configuration with a language-agnostic JSON-RPC
-configuration protocol, plus a built-in effects/decorations pipeline.
+configuration protocol. It includes a built-in eye-candy pipeline enabled by
+default: rounded corners, borders, shadows, animations, opacity effects, and
+per-window **Dual Kawase backdrop blur** behind transparent windows.
 
 ## Safety policy
 
@@ -17,25 +19,37 @@ configuration protocol, plus a built-in effects/decorations pipeline.
   - calloop's `Poll::register` inside a `WaylandSource` that owns the
     Wayland `Display` and unregisters it through calloop's lifecycle;
   - Smithay's `EGLDisplay::new` / `GlesRenderer::new` on the DRM/udev path
-    (single-threaded rendering invariant).
-- The compositor is now Rust/Smithay throughout: no C++ or wlroots remains, and Lua is not embedded.
+    (single-threaded rendering invariant);
+  - re-binding framebuffer 0 after offscreen render passes (`reset_framebuffer`);
+  - copying captured output pixels into client `wl_shm` / linear `dmabuf`
+    buffers for screencopy and image capture (bounds checked, borrow confined
+    to the copy callback).
+- The compositor is Rust/Smithay throughout: no C++ or wlroots remains, and
+  Lua is not embedded. A legacy `~/.config/tilewm/init.lua` path is only
+  honored as an executable config-program pathname when the new config path
+  does not exist; its contents are never interpreted by the compositor.
 
 ## Workspace
 
 - `crates/aquawm-core` — config model + validation, tiling layouts, exact
   gap geometry, layer geometry, rules with substring/exact/glob matching and
-  case-insensitivity, effects config, image decoding (`image`), warning-bar
-  fonts (`fontdb` + `fontdue`), path/watch helpers. Pure logic, heavily
-  unit-tested.
+  case-insensitivity, effects config (decorations, animations, blur), image
+  decoding (`image`), warning-bar fonts (`fontdb` + `fontdue`), path and
+  watch-relevance helpers. Pure logic, heavily unit-tested.
 - `crates/aquawm-proto` — JSON-RPC 2.0 protocol types, events, NDJSON framing.
 - `crates/aquawm-config` — config broker thread: Unix socket server, client
-  threads, config program spawn/watch/debounce/restart with crash-loop
-  backoff, blocking client helper, validation helper.
+  threads, config program spawning, recursive source-file watching, 10 ms
+  debounced hot reload, one-shot respawn / long-running restart logic with
+  crash-loop backoff, blocking client helper, validation helper.
 - `crates/aquawm-ctl` — `aquawm-ctl` CLI and headless `aquawm-configd` host.
-- `crates/aquawm-egl` — approved low-level safe-API shim (Wayland source/EGL bootstrap/framebuffer reset/shm+dmabuf copy).
-- `vendor/smithay` — locally patched Smithay 0.7 (third-party MIT code) adding tablet-pad protocol objects (`zwp_tablet_pad_v2`, pad groups/rings/strips) and XDND drag-and-drop bridging (`X11Wm`/`XwmOfferData` plus the generic input DnD helpers).
+- `crates/aquawm-egl` — approved low-level safe-API shim (Wayland source,
+  EGL/GLES bootstrap, framebuffer reset, shm/dmabuf capture copy).
+- `vendor/smithay` — locally patched Smithay 0.7 (third-party MIT code) adding
+  tablet-pad protocol objects (`zwp_tablet_pad_v2`, pad groups/rings/strips)
+  and XDND drag-and-drop bridging (`X11Wm`/`XwmOfferData` plus the generic
+  input DnD helpers).
 - `crates/aquawm` — the compositor binary:
-  - Smithay + calloop + pure-Rust `wayland-server`, winit/GLES nested backend
+  - Smithay + calloop + pure-Rust `wayland-server`, winit/GLES nested backend,
     and udev/DRM/GBM/libseat/libinput hardware backend;
   - xdg-shell toplevels/tiling (master, dwindle, grid, monocle), workspaces
     with per-workspace layouts, floating, maximized, fullscreen (full output),
@@ -52,11 +66,10 @@ configuration protocol, plus a built-in effects/decorations pipeline.
     wlr-data-control, ext-data-control, primary-selection and data_device,
     client drag-and-drop with icon rendering, `wlr-screencopy-v1` and
     `ext-image-copy-capture-v1` (wl_shm and linux-dmabuf output capture with
-    cursor option),
-    `wp_presentation`, `zwp_virtual_keyboard_v1`,
+    cursor option), `wp_presentation`, `zwp_virtual_keyboard_v1`,
     `zwlr_virtual_pointer_v1`, `zwp_text_input_manager_v3` and
     `zwp_input_method_manager_v2` (IME popup surfaces supported),
-    `zwlr_gamma_control_manager_v1` (applied to DRM CRTC gamma ramps) and
+    `zwlr_gamma_control_manager_v1` (applied to DRM CRTC gamma ramps), and
     `zwp_tablet_manager_v2` / `zwp_tablet_tool_v2` / `zwp_tablet_pad_v2`
     tablet tool and pad input (buttons/groups/rings/strips);
   - input: keyboard, pointer (absolute + relative motion), touch, scroll,
@@ -74,59 +87,92 @@ configuration protocol, plus a built-in effects/decorations pipeline.
     layer-shell surfaces (including popups), rounded-corner windows (offscreen
     texture + signed-distance shader, cached/reused per-window textures),
     animated focus-border colors, soft rounded drop shadows (floating only or
-    `all_windows`), configurable window and inactive opacity, **Dual Kawase
-    blur** with progressive half-resolution downsample/upsample passes, true
-    backdrop blur behind translucent windows (opaque windows composited into
-    the blurred backdrop), fallback warning bar, software cursor (client
-    cursor images supported);
+    `all_windows`), configurable window and inactive opacity, and **Dual
+    Kawase backdrop blur** with progressive half-resolution
+    downsample/upsample passes. Blur is rendered per window from the scene
+    underneath (background plus lower windows), masked to the window's rounded
+    shape, so the surrounding desktop stays crisp and translucent/transparent
+    windows reveal a true blurred backdrop. If blur shaders fail to compile
+    the compositor degrades gracefully to an unblurred scene. Also includes
+    the fallback-config warning bar and software cursor (client cursor images
+    supported);
   - animations: eased window move interpolation, window open fade, window
     close fade from the last rendered frame, direction-aware workspace-switch
     slide/fade with previous-workspace frame ghosts, and focus-border color
     transitions; curves `linear`, `ease-out`, `ease-in-out` and `spring`;
   - outputs and lifecycle: DRM modes from `config.outputs` (exact connector
     name then wildcard, omitted fields default to the monitor's native mode:
-    highest supported resolution and highest refresh rate; unknown modes fall
-    back to native), per-output scale factor
-    (`outputs[].scale`, 0.5..=4.0 including fractional values) with layout in
-    logical coordinates and physical-pixel render targets/offscreen effects,
-    window textures, cursors and screen capture, fractional-scale propagation
-    to clients, VRR toggling (`vrr = 1` always, `2` fullscreen-only), session
-    pause/activate handling, and clean SIGINT/SIGTERM shutdown with socket
-    cleanup.
-- `examples/` — config programs in Python (`config.py`, `config.sh`), a raw
-  JSON snapshot (`config.json`), and a Rust example in
+    highest supported resolution and progressive highest refresh rate; unknown
+    modes fall back to native), per-output scale factor (`outputs[].scale`,
+    0.5..=4.0 including fractional values) with layout in logical coordinates
+    and physical-pixel render targets/offscreen effects, window textures,
+    cursors and screen capture, fractional-scale propagation to clients, VRR
+    toggling (`vrr = 1` always, `2` fullscreen-only), session pause/activate
+    handling, and clean SIGINT/SIGTERM shutdown with socket cleanup.
+- `examples/` — config programs in Python (`config.py`) and POSIX shell
+  (`config.sh`), a raw JSON snapshot (`config.json`), and a Rust example in
   `crates/aquawm-proto/examples/rust_config.rs`.
 - `languages/` — runnable config program examples for C, C++, Rust, Zig, Go,
   Java, Python, JavaScript, TypeScript, Perl, Ruby, PHP, Lua, Bash and Fish,
-  with a launcher/source layout and instant hot reload in every language. See
-  [`languages/README.md`](languages/README.md).
+  with a compiled-launcher/source layout and instant hot reload in every
+  language. See [`languages/README.md`](languages/README.md).
+- `sessions/` — login-manager wrapper (`aquawm-session`) and Wayland session
+  desktop file (`aquawm.desktop`).
+
+## Build and install
+
+```sh
+cargo build --release -p aquawm -p aquawm-ctl
+```
+
+Typical local install layout:
+
+```sh
+install -Dm755 target/release/aquawm      ~/.local/bin/aquawm
+install -Dm755 target/release/aquawm-ctl  ~/.local/bin/aquawm-ctl
+install -Dm755 sessions/aquawm-session    ~/.local/bin/aquawm-session
+install -Dm644 sessions/aquawm.desktop    ~/.local/share/wayland-sessions/aquawm.desktop
+```
+
+For a system-wide install use `/usr/local/bin` and
+`/usr/share/wayland-sessions` with the same files. The login wrapper
+`aquawm-session` sets `XDG_CURRENT_DESKTOP=aquawm` and Wayland session
+variables, clears inherited `WAYLAND_DISPLAY`/`DISPLAY`, and forces
+`--backend udev` unless the caller explicitly supplies `--backend`.
 
 ## Configuration model (any language)
 
-There is no embedded scripting language. A config program written in any
+There is no embedded scripting language. A config program written in **any**
 language connects to the compositor's Unix socket and speaks JSON-RPC 2.0
-over newline-delimited JSON.
+over newline-delimited JSON, or delegates transport to `aquawm-ctl apply -`.
 
+- Default config path: `$XDG_CONFIG_HOME/aquawm/config` (normally
+  `~/.config/aquawm/config`), executed directly if it is an executable file.
+  A helpful `IMPORTANT_README.md` explaining language agnostic configuration
+  lives beside it in the AquaWM config directory.
+- `aquawm [--config-prog <executable>]`; use `--no-config` to skip
+  auto-discovery. `--config-prog` accepts any executable in any language.
 - Socket: `$AQUAWM_CONFIG_SOCKET`, else `$XDG_RUNTIME_DIR/aquawm/config.sock`,
-  else `/tmp/aquawm-<uid>/config.sock` (file mode `0600`, dir `0700`).
-- `aquawm [--config-prog <executable>]`; without `--config-prog` it uses
-  `~/.config/aquawm/config` if executable.
-- The compositor sets `AQUAWM_CONFIG_SOCKET`, `AQUAWM_PROTOCOL_VERSION` and
-  `WAYLAND_DISPLAY` for the config program; once XWayland is ready it also
-  sets `DISPLAY` (the config program is started after XWayland readiness, or
-  immediately when XWayland is disabled/unavailable).
+  else `/tmp/aquawm-<uid>/config.sock` (file mode `0600`, directory `0700`).
+  `--config-socket <path>` overrides the socket path.
+- The compositor exports `AQUAWM_CONFIG_SOCKET`, `AQUAWM_PROTOCOL_VERSION` and
+  `WAYLAND_DISPLAY` to the config program; once XWayland is ready it also
+  exports `DISPLAY` (the config program is started after XWayland readiness,
+  or immediately when XWayland is disabled/unavailable).
 - One-shot programs may apply a snapshot and exit; long-running programs stay
   connected for events and re-apply on `reload_requested`.
-- Config program edits are watched recursively with `notify`/inotify
-  (10 ms debounce): saving the program or any sibling source/helper file in
-  its directory tree broadcasts `reload_requested`, respawns one-shot
-  programs, and restarts running long-running programs so edits in any
-  language apply instantly. Hidden/build/cache directories and generated
-  artifacts are ignored to avoid compiler/editor reload loops; successful
-  one-shot exits are not throttled, while failing scripts/builds use
-  exponential backoff that is cleared immediately by the next source save.
-  Compiled-language examples rebuild into a hidden `.build/` directory only
-  when their source changes.
+- Config program source changes are watched recursively with
+  `notify`/inotify and a 10 ms debounce: saving the program or any sibling
+  source/helper/JSON file in its directory tree broadcasts
+  `reload_requested`, respawns one-shot programs, and restarts running
+  long-running programs so edits in any language apply immediately.
+  Symlinked config programs are followed to watch their real source directory.
+  Hidden/build/cache directories (`.git`, `.build`, `target`, `node_modules`,
+  `__pycache__`, `build`, `dist`, …) and generated/temp artifacts are ignored
+  to prevent compiler/editor reload loops. Successful one-shot exits are not
+  throttled; failing scripts/builds use exponential backoff that is cleared
+  by the next source save. Compiled-language examples rebuild into a hidden
+  `.build/` directory only when their source changes.
 - Methods: `apply_config`, `get_state`, `spawn`, `run_action`,
   `close_window`, `focus_window`, `move_window`, `set_window_floating`,
   `switch_workspace`, `quit`. `close_window` handles both Wayland and X11
@@ -135,24 +181,99 @@ over newline-delimited JSON.
   `focus_changed`, `workspace_changed`, `layout_changed`, `xwayland_ready`,
   `output_added`, `output_removed`, `config_applied`, `config_error`,
   `reload_requested`, `binding_pressed`, `shutdown`.
-- State snapshots include `x11_display` once XWayland is ready, plus
-  `maximized`/`sticky` per window and the active workspace's layout.
-- Output entries accept `name`, `width`, `height`, `refresh` and `scale`
-  (empty name is a wildcard; exact connector name wins over wildcard).
-- Default wallpaper is `/home/csemanpeter/Képek/Wallpapers/SnowyPines.jpg`;
-  override it with the top-level `wallpaper` config field.
-- Rules accept `floating`, `workspace`, `fullscreen`, `maximized`, `sticky`,
-  `opacity`, and `border_color`; `match` fields support `ignore_case` and
-  `match_mode` (`substring`, `exact`, `glob` with `*`/`?`).
-- Built-in keybinding actions include `focus-next`/`focus-prev` (MRU
-  Alt-Tab cycling, cleared on key release), `focus-last`,
-  `toggle-fullscreen`, `toggle-maximized`, `toggle-sticky`,
-  `layout <name>`, `grow-master`/`shrink-master`, `swap-next`/`swap-prev`,
-  and `workspace-next`/`workspace-prev`.
-- Snapshot validation is atomic: invalid snapshots return `CONFIG_INVALID`
-  with per-field messages and leave the previous config untouched.
-- Workspace indices in protocol state/commands are zero-based; legacy
-  keybinding actions `workspace`/`move-to-workspace` remain 1-based.
+- State snapshots include `outputs`, per-window details (`id`, `app_id`,
+  `title`, `class`, `xwayland`, `workspace`, `floating`, `fullscreen`,
+  `maximized`, `sticky`, `focused`, geometry), active workspace/layout,
+  focused window, and `x11_display` once XWayland is ready.
+
+### Snapshot schema and defaults
+
+A snapshot is a JSON object sent in `apply_config.params.config` with
+`schema_version: 1` and a numeric `revision`. Unknown fields are rejected;
+numeric ranges are clamped and semantic errors (bad key names/modifiers/actions
+or invalid rules) reject the whole snapshot atomically with `CONFIG_INVALID`
+and per-field messages, leaving the previous config untouched. Omitted fields
+use the defaults below.
+
+| Field | Default | Notes |
+| --- | --- | --- |
+| `gaps` | `0` | Pixels around windows/output, clamped `0..=256`; exact for odd/even values. |
+| `mfact` | `0.55` | Master column fraction, clamped `0.05..=0.95`. |
+| `nmaster` | `1` | Master window count, minimum 1. |
+| `workspaces` | `4` | `1..=9`; protocol state/commands are zero-based, legacy keybinding actions 1-based. |
+| `layout` | `"master"` | `master`, `dwindle`, `grid`, `monocle`; per-workspace layouts are tracked. |
+| `split_ratio` | `0.5` | Dwindle split fraction, clamped `0.1..=0.9`. |
+| `wallpaper` | `/home/csemanpeter/Képek/Wallpapers/SnowyPines.jpg` | Empty string also uses the default. |
+| `autogenerated_warn` | `true` | Shows the amber fallback-config strip while running on built-in defaults. |
+| `terminal` | `"kitty"` | Used by `spawn-terminal`; falls back through available terminals. |
+| `vrr` | `0` | `0` off, `1` always, `2` fullscreen-only. |
+| `keyboard` | `{layout:"", variant:"", options:""}` | xkb layout/variant/options. |
+| `outputs` | `[]` | Entries accept `name` (empty=wildcard), `width`, `height`, `refresh` (Hz), `scale`; zero width/height/refresh selects the native highest resolution/refresh mode. |
+| `bindings` (alias `keys`) | built-in list | Omitted uses defaults; `[]` disables all bindings. |
+| `rules` | `[]` | Top-to-bottom match rules; later matches win. |
+| `decorations` | see below | Rounded corners, borders, shadows. |
+| `animations` | see below | Window/workspace/border animations. |
+| `effects` | see below | Blur and window opacity. |
+
+Default keybindings: `Super+Return` spawn-terminal, `Super+j`/`Super+k`
+focus-next/prev, `Super+Tab` focus-next, `Super+q` close, `Super+m` quit,
+`Super+Shift+r` reload-config, `Super+t` toggle-floating, `Super+f`
+toggle-fullscreen, `Super+1..4` workspace 1..4, `Super+Shift+1..4`
+move-to-workspace 1..4, `Super+Left`/`Right` workspace prev/next,
+`Super+Shift+h`/`l` swap prev/next. Other actions include `toggle-maximized`,
+`toggle-sticky`, `layout <name>`, `grow-master`, `shrink-master`,
+`focus-last`, `focus-next`/`focus-prev` (MRU Alt-Tab cycling, cleared on key
+release), `workspace-next`/`workspace-prev`, and structured actions
+`{"workspace": N}`, `{"notify": {"name": "..."}}`,
+`{"spawn": {"argv": [...]}}`.
+
+Window rules accept `floating`, `workspace`, `fullscreen`, `maximized`,
+`sticky`, `opacity` and `border_color`. The `match` object accepts `app_id`,
+`title`, `xwayland`, `ignore_case`, and `match_mode` (`substring` default,
+`exact`, or `glob` with `*`/`?`).
+
+**Eye candy is enabled by default**, including blur:
+
+```json
+{
+  "decorations": {
+    "corner_radius": 10,
+    "border_width": 2,
+    "active_border": "#4ea1ff",
+    "inactive_border": "#3a3a44",
+    "shadow": {
+      "enabled": true,
+      "size": 18,
+      "opacity": 0.35,
+      "color": "#000000",
+      "all_windows": false
+    }
+  },
+  "animations": {
+    "enabled": true,
+    "duration_ms": 180,
+    "curve": "ease-out",
+    "window_move": true,
+    "window_fade": true,
+    "window_close": true,
+    "border_transition": true,
+    "workspace_switch": true
+  },
+  "effects": {
+    "blur": {"enabled": true, "radius": 12, "passes": 2},
+    "window_opacity": 1.0,
+    "inactive_opacity": 1.0
+  }
+}
+```
+
+`decorations.corner_radius` clamps `0..=64`, `border_width` `0..=16`, shadow
+size `0..=64` and opacity `0.0..=1.0`. `animations.duration_ms` clamps
+`0..=2000`; curves are `linear`, `ease-out`, `ease-in-out`, `spring`.
+`effects.blur.radius` is in logical pixels (`0..=64`), `passes` `1..=4`
+(progressive half-resolution Dual Kawase downsample/upsample passes).
+`window_opacity`/`inactive_opacity` clamp `0.1..=1.0`; either can be lowered
+to make windows translucent so the blurred backdrop shows through.
 
 ## Running
 
@@ -161,12 +282,25 @@ Nested under an existing Wayland/X11 session (default when
 
 ```sh
 cargo run -p aquawm -- --config-prog ./examples/config.py
+cargo run -p aquawm -- --config-prog ./languages/rust/config
 ```
 
 Inside the nested window, launch apps with the printed
 `WAYLAND_DISPLAY=wayland-N` (and `DISPLAY=:M` for X11 apps once XWayland is
 ready). Or use `--command 'alacritty'` to spawn a command on the nested
-display. The config socket is printed at startup; control it with:
+display. Command-line options:
+
+```
+--config-prog <PATH>      Config program executable in any language
+--config-args <ARG>       Extra argument passed to the config program
+--config-socket <PATH>    Override the config protocol socket path
+--no-config               Do not auto-discover ~/.config/aquawm/config
+--command <CMD>           Spawn a command after startup (testing)
+--no-xwayland             Do not start XWayland / X11 WM
+--backend auto|winit|udev Backend selection (auto chooses udev without a display env)
+```
+
+Control the compositor with:
 
 ```sh
 aquawm-ctl --socket <sock> state
@@ -179,13 +313,18 @@ aquawm-ctl --socket <sock> focus <id>
 aquawm-ctl --socket <sock> move <id> <workspace>
 aquawm-ctl --socket <sock> float <id>
 aquawm-ctl --socket <sock> switch-workspace <workspace>
+aquawm-ctl --socket <sock> events
 aquawm-ctl --socket <sock> quit
 ```
 
+`aquawm-ctl` resolves the socket from `--socket`, `$AQUAWM_CONFIG_SOCKET`,
+`$XDG_RUNTIME_DIR/aquawm/config.sock`, or `/tmp/aquawm-<uid>/config.sock`.
+
 Hardware (DRM/KMS, from a TTY; requires seatd/logind session):
 `aquawm --backend udev` (auto selects udev when no nested display env is set).
-Backend selection: `--backend auto|winit|udev`. Add `--no-xwayland` to skip
-starting XWayland/X11 support.
+Add `--no-xwayland` to skip starting XWayland/X11 support. The login wrapper
+`sessions/aquawm-session` is the recommended way to start it from a login
+manager.
 
 ### Dependencies (Arch/CachyOS)
 
@@ -196,16 +335,35 @@ Lua, libjpeg/libpng, FreeType or Fontconfig development packages are needed.
 NixOS: `nix develop`, `nix build`, or import `nixosModules.aquawm` and set
 `programs.aquawm.enable = true;`.
 
+## Tests
+
+```sh
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all -- --check
+./scripts/check-no-unsafe.sh
+```
+
+The test suite covers core geometry/config/protocol logic including exact
+odd/even gaps, richer rules and match modes, new actions, animation curves
+and colors, config broker spawning/watching/throttling, recursive source-file
+hot reload and long-running program restart, symlinked config watching,
+deferred config program startup, CLI end-to-end flows, language config
+programs, and error handling. Nested runtime checks also cover Wayland
+protocol globals, XWayland windows, rich rule outcomes, MRU focus restoration
+on close, per-window actions, bidirectional X11 clipboard bridging, signal
+shutdown, and per-window Dual Kawase blur (crisp desktop outside windows,
+blurred backdrop inside transparent/translucent windows with rounded masking).
+
 ## Known gaps / parity notes
 
 - Tiling still assumes a single output (as in the original). Hardware backend
   handles one GPU/output and does not yet hotplug outputs dynamically.
-- Hardware udev/DRM backend has not been runtime-verified on a TTY/KMS
-  session from inside a running desktop session; it needs a manual bare-metal
-  test. It handles one GPU/output at a time, ignores hotplugged outputs, and
-  falls back to the native (highest resolution/refresh) driver-listed mode
-  when a configured mode is not offered by the driver (it never synthesizes
-  custom modes).
+- Hardware udev/DRM backend has been verified in a real login-manager/TTY
+  session, but remains limited to one GPU/output at a time, ignores hotplugged
+  outputs, and falls back to the native (highest resolution/progressive
+  refresh) driver-listed mode when a configured mode is not offered by the
+  driver (it never synthesizes custom modes).
 - XWayland is spawned eagerly at startup (idle until an X11 client connects)
   unless `--no-xwayland` is passed; true lazy spawn on first X connection is
   not implemented.
@@ -219,25 +377,10 @@ NixOS: `nix develop`, `nix build`, or import `nixosModules.aquawm` and set
 - Window rules are evaluated at first commit and re-evaluated when
   app_id/class/title or config rules change. Removing a workspace rule leaves
   the window on its current workspace instead of restoring the previous one.
+- Backdrop blur depends on GLES custom-shader support; on a renderer where
+  shader compilation fails the compositor logs a warning and renders without
+  blur instead of failing the frame.
 
 ## License
 
 MIT — see [LICENSE](LICENSE).
-
-## Testing
-
-```sh
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-cargo fmt --all -- --check
-./scripts/check-no-unsafe.sh
-```
-
-The test suite covers core geometry/config/protocol logic including exact
-odd/even gaps, richer rules and match modes, new actions, animation curves
-and colors, config broker spawning/watching/throttling, recursive source-file
-hot reload and long-running program restart, deferred config program startup,
-CLI end-to-end flows, language config programs, and error handling. Nested runtime checks also cover Wayland protocol globals,
-XWayland windows, rich rule outcomes, MRU focus restoration on close,
-per-window actions, bidirectional X11 clipboard bridging, and signal
-shutdown.

@@ -8,9 +8,15 @@ program is just an executable that either:
    2.0 (`apply_config`), or
 2. calls `aquawm-ctl apply -` (which does the socket transport for it).
 
-These examples are functionally identical snapshots so you can pick your
-favorite language. They are representative, not an exhaustive list — if your
-language can open a Unix socket or run `aquawm-ctl`, it works.
+Most examples are functionally identical snapshots so you can pick your
+favorite language; the Rust example intentionally uses a different
+configuration (custom keybindings/rules, `hu` keyboard, seven workspaces,
+monocle layout, pink borders, heavier blur/animation settings, custom opacity)
+to show the full schema works from any language. All examples leave the
+built-in eye-candy pipeline enabled, including Dual Kawase backdrop blur
+(`effects.blur.enabled` defaults to `true`). They are representative, not an
+exhaustive list — if your language can open a Unix socket or run `aquawm-ctl`,
+it works.
 
 ## Examples
 

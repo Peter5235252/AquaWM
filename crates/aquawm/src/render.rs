@@ -35,6 +35,7 @@ pub struct ShaderCache {
     pub rounded: Option<GlesTexProgram>,
     pub blur_down: Option<GlesTexProgram>,
     pub blur_up: Option<GlesTexProgram>,
+    pub blur_mask: Option<GlesTexProgram>,
     pub border: Option<GlesPixelProgram>,
     pub shadow: Option<GlesPixelProgram>,
 }
@@ -69,13 +70,17 @@ uniform vec2 texel_size;
 uniform float radius;
 varying vec2 v_coords;
 
+vec4 tap(vec2 uv) {
+    return texture2D(tex, clamp(uv, vec2(0.0), vec2(1.0)));
+}
+
 void main() {
     vec2 off = texel_size * max(radius, 0.5);
-    vec4 sum = texture2D(tex, v_coords) * 4.0;
-    sum += texture2D(tex, v_coords + vec2(-off.x, -off.y));
-    sum += texture2D(tex, v_coords + vec2( off.x, -off.y));
-    sum += texture2D(tex, v_coords + vec2(-off.x,  off.y));
-    sum += texture2D(tex, v_coords + vec2( off.x,  off.y));
+    vec4 sum = tap(v_coords) * 4.0;
+    sum += tap(v_coords + vec2(-off.x, -off.y));
+    sum += tap(v_coords + vec2( off.x, -off.y));
+    sum += tap(v_coords + vec2(-off.x,  off.y));
+    sum += tap(v_coords + vec2( off.x,  off.y));
     gl_FragColor = sum / 8.0 * alpha;
 }
 "#;
@@ -89,18 +94,45 @@ uniform vec2 texel_size;
 uniform float radius;
 varying vec2 v_coords;
 
+vec4 tap(vec2 uv) {
+    return texture2D(tex, clamp(uv, vec2(0.0), vec2(1.0)));
+}
+
 void main() {
     vec2 off = texel_size * max(radius, 0.5);
-    vec4 sum = texture2D(tex, v_coords) * 4.0;
-    sum += texture2D(tex, v_coords + vec2(-off.x, 0.0)) * 2.0;
-    sum += texture2D(tex, v_coords + vec2( off.x, 0.0)) * 2.0;
-    sum += texture2D(tex, v_coords + vec2(0.0, -off.y)) * 2.0;
-    sum += texture2D(tex, v_coords + vec2(0.0,  off.y)) * 2.0;
-    sum += texture2D(tex, v_coords + vec2(-off.x, -off.y));
-    sum += texture2D(tex, v_coords + vec2( off.x, -off.y));
-    sum += texture2D(tex, v_coords + vec2(-off.x,  off.y));
-    sum += texture2D(tex, v_coords + vec2( off.x,  off.y));
+    vec4 sum = tap(v_coords) * 4.0;
+    sum += tap(v_coords + vec2(-off.x, 0.0)) * 2.0;
+    sum += tap(v_coords + vec2( off.x, 0.0)) * 2.0;
+    sum += tap(v_coords + vec2(0.0, -off.y)) * 2.0;
+    sum += tap(v_coords + vec2(0.0,  off.y)) * 2.0;
+    sum += tap(v_coords + vec2(-off.x, -off.y));
+    sum += tap(v_coords + vec2( off.x, -off.y));
+    sum += tap(v_coords + vec2(-off.x,  off.y));
+    sum += tap(v_coords + vec2( off.x,  off.y));
     gl_FragColor = sum / 16.0 * alpha;
+}
+"#;
+
+const BLUR_MASK_SHADER: &str = r#"
+//_DEFINES_
+precision mediump float;
+uniform sampler2D tex;
+uniform float alpha;
+uniform vec2 tex_size;
+uniform vec4 rect;
+uniform float radius;
+varying vec2 v_coords;
+
+void main() {
+    vec4 color = texture2D(tex, v_coords);
+    vec2 p = v_coords * tex_size;
+    vec2 local = p - rect.xy;
+    vec2 half_size = rect.zw * 0.5;
+    float r = min(radius, min(half_size.x, half_size.y));
+    vec2 q = abs(local - half_size) - (half_size - vec2(r));
+    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+    float mask = clamp(0.5 - d, 0.0, 1.0);
+    gl_FragColor = vec4(color.rgb * mask, color.a * mask) * alpha;
 }
 "#;
 
@@ -149,6 +181,101 @@ void main() {
 }
 "#;
 
+/// A blurred backdrop element masked to a rounded window rectangle.
+///
+/// The texture covers `dst` (an expanded region around the window) and is
+/// drawn with a custom shader that samples the blurred backdrop and applies a
+/// rounded-rectangle mask in physical pixels, so crisp desktop remains
+/// untouched outside windows and transparent windows reveal a true blur of
+/// everything underneath them.
+#[derive(Debug)]
+pub struct MaskedBlurElement {
+    id: Id,
+    texture: GlesTexture,
+    program: GlesTexProgram,
+    dst: Rectangle<i32, Physical>,
+    uniforms: Vec<Uniform<'static>>,
+}
+
+impl MaskedBlurElement {
+    fn new(
+        texture: GlesTexture,
+        program: GlesTexProgram,
+        dst: Rectangle<i32, Physical>,
+        uniforms: Vec<Uniform<'_>>,
+    ) -> Self {
+        Self {
+            id: Id::new(),
+            texture,
+            program,
+            dst,
+            uniforms: uniforms.into_iter().map(|u| u.into_owned()).collect(),
+        }
+    }
+}
+
+impl Element for MaskedBlurElement {
+    fn id(&self) -> &Id {
+        &self.id
+    }
+
+    fn current_commit(&self) -> ElementCommitCounter {
+        ElementCommitCounter::default()
+    }
+
+    fn location(&self, _scale: Scale<f64>) -> Point<i32, Physical> {
+        self.dst.loc
+    }
+
+    fn src(&self) -> Rectangle<f64, BufferCoord> {
+        Rectangle::from_size(self.texture.size()).to_f64()
+    }
+
+    fn transform(&self) -> Transform {
+        Transform::Normal
+    }
+
+    fn geometry(&self, _scale: Scale<f64>) -> Rectangle<i32, Physical> {
+        self.dst
+    }
+
+    fn opaque_regions(&self, _scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
+        OpaqueRegions::default()
+    }
+
+    fn alpha(&self) -> f32 {
+        1.0
+    }
+
+    fn kind(&self) -> Kind {
+        Kind::Unspecified
+    }
+}
+
+impl RenderElement<GlesRenderer> for MaskedBlurElement {
+    fn draw(
+        &self,
+        frame: &mut GlesFrame<'_, '_>,
+        src: Rectangle<f64, BufferCoord>,
+        dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        opaque_regions: &[Rectangle<i32, Physical>],
+    ) -> Result<(), GlesError> {
+        let _ = src;
+        frame.render_texture_from_to(
+            &self.texture,
+            Rectangle::from_size(self.texture.size()).to_f64(),
+            dst,
+            damage,
+            opaque_regions,
+            Transform::Normal,
+            1.0,
+            Some(&self.program),
+            &self.uniforms,
+        )
+    }
+}
+
 pub enum OutputElement {
     Surface(WaylandSurfaceRenderElement<GlesRenderer>),
     Memory(MemoryRenderBufferRenderElement<GlesRenderer>),
@@ -156,6 +283,7 @@ pub enum OutputElement {
     Texture(TextureRenderElement<GlesTexture>),
     Shader(TextureShaderElement),
     Pixel(PixelShaderElement),
+    Blur(MaskedBlurElement),
 }
 
 impl std::fmt::Debug for OutputElement {
@@ -167,6 +295,7 @@ impl std::fmt::Debug for OutputElement {
             Self::Texture(e) => f.debug_tuple("Texture").field(e).finish(),
             Self::Shader(e) => f.debug_tuple("Shader").field(e).finish(),
             Self::Pixel(e) => f.debug_tuple("Pixel").field(e).finish(),
+            Self::Blur(e) => f.debug_tuple("Blur").field(e).finish(),
         }
     }
 }
@@ -180,6 +309,7 @@ impl Element for OutputElement {
             Self::Texture(e) => e.id(),
             Self::Shader(e) => e.id(),
             Self::Pixel(e) => e.id(),
+            Self::Blur(e) => e.id(),
         }
     }
 
@@ -191,6 +321,7 @@ impl Element for OutputElement {
             Self::Texture(e) => e.current_commit(),
             Self::Shader(e) => e.current_commit(),
             Self::Pixel(e) => e.current_commit(),
+            Self::Blur(e) => e.current_commit(),
         }
     }
 
@@ -202,6 +333,7 @@ impl Element for OutputElement {
             Self::Texture(e) => e.location(scale),
             Self::Shader(e) => e.location(scale),
             Self::Pixel(e) => e.location(scale),
+            Self::Blur(e) => e.location(scale),
         }
     }
 
@@ -213,6 +345,7 @@ impl Element for OutputElement {
             Self::Texture(e) => e.src(),
             Self::Shader(e) => e.src(),
             Self::Pixel(e) => e.src(),
+            Self::Blur(e) => e.src(),
         }
     }
 
@@ -224,6 +357,7 @@ impl Element for OutputElement {
             Self::Texture(e) => e.transform(),
             Self::Shader(e) => e.transform(),
             Self::Pixel(e) => e.transform(),
+            Self::Blur(e) => e.transform(),
         }
     }
 
@@ -235,6 +369,7 @@ impl Element for OutputElement {
             Self::Texture(e) => e.geometry(scale),
             Self::Shader(e) => e.geometry(scale),
             Self::Pixel(e) => e.geometry(scale),
+            Self::Blur(e) => e.geometry(scale),
         }
     }
 
@@ -246,6 +381,7 @@ impl Element for OutputElement {
             Self::Texture(e) => e.opaque_regions(scale),
             Self::Shader(e) => e.opaque_regions(scale),
             Self::Pixel(e) => e.opaque_regions(scale),
+            Self::Blur(e) => e.opaque_regions(scale),
         }
     }
 
@@ -257,6 +393,7 @@ impl Element for OutputElement {
             Self::Texture(e) => e.alpha(),
             Self::Shader(e) => e.alpha(),
             Self::Pixel(e) => e.alpha(),
+            Self::Blur(e) => e.alpha(),
         }
     }
 
@@ -268,6 +405,7 @@ impl Element for OutputElement {
             Self::Texture(e) => e.kind(),
             Self::Shader(e) => e.kind(),
             Self::Pixel(e) => e.kind(),
+            Self::Blur(e) => e.kind(),
         }
     }
 }
@@ -298,6 +436,9 @@ impl RenderElement<GlesRenderer> for OutputElement {
                 RenderElement::<GlesRenderer>::draw(e, frame, src, dst, damage, opaque_regions)
             }
             Self::Pixel(e) => {
+                RenderElement::<GlesRenderer>::draw(e, frame, src, dst, damage, opaque_regions)
+            }
+            Self::Blur(e) => {
                 RenderElement::<GlesRenderer>::draw(e, frame, src, dst, damage, opaque_regions)
             }
         }
@@ -346,6 +487,25 @@ fn ensure_kawase_shaders(
     ))
 }
 
+fn ensure_blur_mask_shader(
+    renderer: &mut GlesRenderer,
+    cache: &mut ShaderCache,
+) -> Result<GlesTexProgram, GlesError> {
+    if let Some(program) = &cache.blur_mask {
+        return Ok(program.clone());
+    }
+    let program = renderer.compile_custom_texture_shader(
+        BLUR_MASK_SHADER,
+        &[
+            UniformName::new("tex_size", UniformType::_2f),
+            UniformName::new("rect", UniformType::_4f),
+            UniformName::new("radius", UniformType::_1f),
+        ],
+    )?;
+    cache.blur_mask = Some(program.clone());
+    Ok(program)
+}
+
 fn ensure_border_shader(
     renderer: &mut GlesRenderer,
     cache: &mut ShaderCache,
@@ -391,6 +551,7 @@ fn render_slices_to_texture<E: RenderElement<GlesRenderer>>(
     clear: [f32; 4],
     existing: Option<GlesTexture>,
     scale: Scale<f64>,
+    origin: Point<i32, Physical>,
 ) -> Result<GlesTexture, GlesError> {
     let buf_size = Size::<i32, BufferCoord>::from((size.w.max(1), size.h.max(1)));
     let mut texture = match existing {
@@ -408,11 +569,16 @@ fn render_slices_to_texture<E: RenderElement<GlesRenderer>>(
         for part in parts {
             for el in *part {
                 let src = el.src();
-                let dst = el.geometry(scale);
+                let mut dst = el.geometry(scale);
+                // Translate screen-space element geometry into the offscreen
+                // target; GL scissor clips anything outside the target.
+                dst.loc.x -= origin.x;
+                dst.loc.y -= origin.y;
                 if dst.size.w <= 0 || dst.size.h <= 0 {
                     continue;
                 }
-                RenderElement::<GlesRenderer>::draw(el, &mut frame, src, dst, &[full], &[])?;
+                let local_damage = [Rectangle::from_size(dst.size)];
+                RenderElement::<GlesRenderer>::draw(el, &mut frame, src, dst, &local_damage, &[])?;
             }
         }
         Ok(())
@@ -425,6 +591,7 @@ fn render_slices_to_texture<E: RenderElement<GlesRenderer>>(
     Ok(texture)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_parts_to_texture(
     renderer: &mut GlesRenderer,
     size: Size<i32, Physical>,
@@ -432,8 +599,9 @@ fn render_parts_to_texture(
     clear: [f32; 4],
     existing: Option<GlesTexture>,
     scale: Scale<f64>,
+    origin: Point<i32, Physical>,
 ) -> Result<GlesTexture, GlesError> {
-    render_slices_to_texture(renderer, size, parts, clear, existing, scale)
+    render_slices_to_texture(renderer, size, parts, clear, existing, scale, origin)
 }
 
 fn render_elements_to_texture_reusing<E: RenderElement<GlesRenderer>>(
@@ -444,7 +612,15 @@ fn render_elements_to_texture_reusing<E: RenderElement<GlesRenderer>>(
     existing: Option<GlesTexture>,
     scale: Scale<f64>,
 ) -> Result<GlesTexture, GlesError> {
-    render_slices_to_texture(renderer, size, &[elements], clear, existing, scale)
+    render_slices_to_texture(
+        renderer,
+        size,
+        &[elements],
+        clear,
+        existing,
+        scale,
+        Point::<i32, Physical>::from((0, 0)),
+    )
 }
 
 fn render_texture_pass(
@@ -522,6 +698,83 @@ fn blur_texture(
         current = render_texture_pass(renderer, &current, target, up, radius)?;
     }
     Ok(current)
+}
+
+/// Render the scene below one window, run Dual Kawase blur on it, and return
+/// a rounded-window-masked backdrop element. Only the expanded window region
+/// is rendered/blurred, leaving the rest of the desktop crisp and fast.
+#[allow(clippy::too_many_arguments)]
+fn render_window_blur(
+    renderer: &mut GlesRenderer,
+    background: &[OutputElement],
+    lower_windows: &[OutputElement],
+    window_rect: Rectangle<i32, Physical>,
+    output_size: Size<i32, Physical>,
+    scale: Scale<f64>,
+    scale_val: f64,
+    corner_radius: i32,
+    blur_radius: i32,
+    blur_passes: i32,
+    down: &GlesTexProgram,
+    up: &GlesTexProgram,
+    mask: &GlesTexProgram,
+) -> Result<MaskedBlurElement, GlesError> {
+    let margin = ((blur_radius.max(0) as f64 * scale_val).ceil() as i32) + 2;
+    let x0 = (window_rect.loc.x - margin).max(0);
+    let y0 = (window_rect.loc.y - margin).max(0);
+    let x1 = (window_rect.loc.x + window_rect.size.w + margin).min(output_size.w);
+    let y1 = (window_rect.loc.y + window_rect.size.h + margin).min(output_size.h);
+    if x1 <= x0 || y1 <= y0 {
+        return Err(GlesError::UnexpectedSize);
+    }
+    let src_rect = Rectangle::<i32, Physical>::new(
+        (x0, y0).into(),
+        ((x1 - x0).max(1), (y1 - y0).max(1)).into(),
+    );
+    let parts: Vec<&[OutputElement]> = vec![background, lower_windows];
+    let texture = render_parts_to_texture(
+        renderer,
+        src_rect.size,
+        &parts,
+        [0.055, 0.065, 0.09, 1.0],
+        None,
+        scale,
+        src_rect.loc,
+    )?;
+    let blurred = blur_texture(
+        renderer,
+        texture,
+        src_rect.size,
+        blur_passes,
+        (blur_radius as f32 * 0.125).max(0.5),
+        down,
+        up,
+    )?;
+    let uniforms = vec![
+        Uniform::new(
+            "tex_size",
+            UniformValue::_2f(src_rect.size.w as f32, src_rect.size.h as f32),
+        ),
+        Uniform::new(
+            "rect",
+            UniformValue::_4f(
+                (window_rect.loc.x - src_rect.loc.x) as f32,
+                (window_rect.loc.y - src_rect.loc.y) as f32,
+                window_rect.size.w as f32,
+                window_rect.size.h as f32,
+            ),
+        ),
+        Uniform::new(
+            "radius",
+            UniformValue::_1f(corner_radius.max(0) as f32 * scale_val as f32),
+        ),
+    ];
+    Ok(MaskedBlurElement::new(
+        blurred,
+        mask.clone(),
+        src_rect,
+        uniforms,
+    ))
 }
 
 fn layer_entries(
@@ -647,6 +900,7 @@ fn capture_snapshot(
         [0.055, 0.065, 0.09, 1.0],
         None,
         scale,
+        Point::<i32, Physical>::from((0, 0)),
     )
 }
 
@@ -778,14 +1032,6 @@ pub fn build_output_elements(
     let opacity = state.config.effects.window_opacity.clamp(0.1, 1.0);
     let inactive_opacity = state.config.effects.inactive_opacity.clamp(0.1, 1.0);
     let deco = state.config.decorations.clone();
-    let effective_opacity = |view: &crate::state::ViewEntry| -> f32 {
-        let dim = if state.focused == Some(view.id) {
-            1.0
-        } else {
-            inactive_opacity
-        };
-        (view.opacity * dim * view.rule_opacity.unwrap_or(1.0) * opacity).clamp(0.0, 1.0)
-    };
 
     // ----- background: wallpaper + background/bottom layer surfaces -----
     let mut background: Vec<OutputElement> = Vec::new();
@@ -823,13 +1069,20 @@ pub fn build_output_elements(
     );
     render_layer_group(renderer, state, WlrLayer::Bottom, scale, &mut background);
 
-    // Backdrop blur: Dual Kawase blur of the background. When any visible
-    // window is translucent, opaque windows are composited into the backdrop
-    // first so translucent windows show a true blurred scene behind them.
+    // Backdrop blur: Dual Kawase blur is rendered per-window from the scene
+    // underneath (background + lower windows) and masked to the window's
+    // rounded shape. This keeps the desktop crisp outside windows and makes
+    // translucent windows reveal a true blur of whatever is behind them.
     let blur_cfg = state.config.effects.blur.clone();
     let blur_programs = if blur_cfg.enabled && blur_cfg.radius > 0 {
         match ensure_kawase_shaders(renderer, &mut state.shaders) {
-            Ok(programs) => Some(programs),
+            Ok((down, up)) => match ensure_blur_mask_shader(renderer, &mut state.shaders) {
+                Ok(mask) => Some((down, up, mask)),
+                Err(e) => {
+                    tracing::warn!("failed to compile Dual Kawase mask shader: {e}");
+                    None
+                }
+            },
             Err(e) => {
                 tracing::warn!("failed to compile Dual Kawase shaders: {e}");
                 None
@@ -838,87 +1091,6 @@ pub fn build_output_elements(
     } else {
         None
     };
-    let has_translucent = state.views.iter().any(|v| {
-        v.window.alive()
-            && state.is_view_on_active(v)
-            && !v.unmanaged
-            && effective_opacity(v) < 0.999
-    });
-    if let Some((down, up)) = blur_programs {
-        let phys_size = physical_size;
-        let mut opaque_backdrop: Vec<OutputElement> = Vec::new();
-        if has_translucent {
-            for window in state.space.elements() {
-                let Some(vidx) = state.views.iter().position(|v| &v.window == window) else {
-                    continue;
-                };
-                let view = &state.views[vidx];
-                if !view.window.alive()
-                    || !state.is_view_on_active(view)
-                    || effective_opacity(view) < 0.999
-                {
-                    continue;
-                }
-                let geo = view.window.geometry();
-                let origin = Point::<i32, Physical>::from((
-                    ((view.render_x - geo.loc.x as f32) as f64 * scale_val).round() as i32,
-                    ((view.render_y - geo.loc.y as f32) as f64 * scale_val).round() as i32,
-                ));
-                let els: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
-                    AsRenderElements::render_elements(&view.window, renderer, origin, scale, 1.0);
-                opaque_backdrop.extend(els.into_iter().map(OutputElement::Surface));
-            }
-        }
-        let parts: Vec<&[OutputElement]> = if has_translucent {
-            vec![&background, &opaque_backdrop]
-        } else {
-            vec![&background]
-        };
-        match render_parts_to_texture(
-            renderer,
-            phys_size,
-            &parts,
-            [0.055, 0.065, 0.09, 1.0],
-            None,
-            scale,
-        ) {
-            Ok(tex) => match blur_texture(
-                renderer,
-                tex,
-                phys_size,
-                blur_cfg.passes,
-                (blur_cfg.radius as f32 * 0.125).max(0.5),
-                &down,
-                &up,
-            ) {
-                Ok(blurred) => {
-                    let buffer =
-                        TextureBuffer::from_texture(renderer, blurred, 1, Transform::Normal, None);
-                    let el = TextureRenderElement::from_texture_buffer(
-                        Point::<f64, Physical>::from((0.0, 0.0)),
-                        &buffer,
-                        None,
-                        None,
-                        Some(output_size),
-                        Kind::Unspecified,
-                    );
-                    elements.push(OutputElement::Texture(el));
-                }
-                Err(e) => {
-                    tracing::warn!("Dual Kawase blur pass failed: {e}");
-                    elements.extend(background);
-                    elements.extend(opaque_backdrop);
-                }
-            },
-            Err(e) => {
-                tracing::warn!("background offscreen render failed: {e}");
-                elements.extend(background);
-                elements.extend(opaque_backdrop);
-            }
-        }
-    } else {
-        elements.extend(background);
-    }
 
     // ----- soft rounded drop shadows -----
     let shadow = &deco.shadow;
@@ -1031,7 +1203,8 @@ pub fn build_output_elements(
     let any_fade = state.views.iter().any(|v| {
         state.is_view_on_active(v) && v.window.alive() && !v.fullscreen && v.opacity < 0.999
     });
-    let use_rounded = (radius > 0 || any_fade || capture_frames) && !has_fullscreen;
+    let use_rounded =
+        (radius > 0 || any_fade || capture_frames || blur_programs.is_some()) && !has_fullscreen;
     let rounded_program = if radius > 0 {
         ensure_rounded_shader(renderer, &mut state.shaders).ok()
     } else {
@@ -1130,6 +1303,7 @@ pub fn build_output_elements(
                 )
             })
             .collect();
+        let mut lower_windows: Vec<OutputElement> = Vec::new();
         for (id, x, y, w, h, view_opacity) in active_views {
             let Some(idx) = state.view_index_by_id(id) else {
                 continue;
@@ -1177,6 +1351,34 @@ pub fn build_output_elements(
                 w,
                 h,
             });
+            if let Some((down, up, mask)) = &blur_programs {
+                let win_rect = Rectangle::<i32, Physical>::new(
+                    (
+                        (x as f64 * scale_val).round() as i32,
+                        (y as f64 * scale_val).round() as i32,
+                    )
+                        .into(),
+                    (phys.w, phys.h).into(),
+                );
+                match render_window_blur(
+                    renderer,
+                    &background,
+                    &lower_windows,
+                    win_rect,
+                    physical_size,
+                    scale,
+                    scale_val,
+                    radius,
+                    blur_cfg.radius,
+                    blur_cfg.passes,
+                    down,
+                    up,
+                    mask,
+                ) {
+                    Ok(blur) => elements.push(OutputElement::Blur(blur)),
+                    Err(e) => tracing::warn!("Dual Kawase blur pass failed: {e}"),
+                }
+            }
             let buffer = TextureBuffer::from_texture(renderer, tex, 1, Transform::Normal, None);
             let elem_alpha = (opacity * view_opacity).clamp(0.0, 1.0);
             let inner = TextureRenderElement::from_texture_buffer(
@@ -1202,6 +1404,20 @@ pub fn build_output_elements(
                 elements.push(OutputElement::Shader(shader));
             } else {
                 elements.push(OutputElement::Texture(inner));
+            }
+            if blur_programs.is_some() {
+                // Raw surface elements of this window become part of the
+                // backdrop for windows stacked above it.
+                let abs_origin = Point::<i32, Physical>::from((
+                    ((x as f64 - geo.loc.x as f64) * scale_val).round() as i32,
+                    ((y as f64 - geo.loc.y as f64) * scale_val).round() as i32,
+                ));
+                let abs_alpha = (opacity * view_opacity).clamp(0.0, 1.0);
+                let lower_els: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
+                    AsRenderElements::render_elements(
+                        &window, renderer, abs_origin, scale, abs_alpha,
+                    );
+                lower_windows.extend(lower_els.into_iter().map(OutputElement::Surface));
             }
         }
         if radius == 0 && deco.border_width > 0 {
@@ -1422,6 +1638,13 @@ pub fn build_output_elements(
             elements.extend(els.into_iter().map(OutputElement::Surface));
         }
     }
+
+    // The background stayed separate while blur backdrops borrowed it; prepend
+    // it now that all foreground/blur elements are built so captures and the
+    // final output include the wallpaper and background/bottom layers.
+    let mut with_background = background;
+    with_background.append(&mut elements);
+    elements = with_background;
 
     // Captures that do not want the cursor composited are serviced before
     // the cursor/drag-icon are appended to the element list.

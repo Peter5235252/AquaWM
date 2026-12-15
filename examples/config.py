@@ -87,7 +87,7 @@ def build_config():
         },
         "effects": {
             # Dual Kawase blur (radius controls tap spacing, passes 1..4)
-            "blur": {"enabled": False, "radius": 12, "passes": 2},
+            "blur": {"enabled": True, "radius": 12, "passes": 2},
             "window_opacity": 1.0,
             "inactive_opacity": 1.0,
         },

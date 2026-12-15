@@ -39,7 +39,7 @@
   },
   "effects": {
     "blur": {
-      "enabled": false,
+      "enabled": true,
       "radius": 12,
       "passes": 2
     },

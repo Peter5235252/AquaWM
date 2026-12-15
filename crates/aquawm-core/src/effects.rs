@@ -235,7 +235,7 @@ pub struct Blur {
 impl Default for Blur {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: true,
             radius: 12,
             passes: 2,
         }
@@ -282,7 +282,9 @@ mod tests {
     #[test]
     fn defaults_are_tasteful_and_serializable() {
         let effects = Effects::default();
-        assert!(!effects.blur.enabled);
+        assert!(effects.blur.enabled);
+        assert!(effects.blur.radius > 0);
+        assert!(effects.blur.passes >= 1);
         assert_eq!(effects.window_opacity, 1.0);
         assert_eq!(effects.inactive_opacity, 1.0);
         let deco = Decorations::default();
