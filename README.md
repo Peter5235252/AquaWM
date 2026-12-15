@@ -48,7 +48,11 @@ configuration protocol, plus a built-in effects/decorations pipeline.
     formats), viewporter, fractional-scale, xdg-decoration, xdg-activation,
     wp_cursor_shape, pointer-constraints + relative-pointer, idle-inhibit,
     keyboard-shortcuts-inhibit, ext-session-lock, ext-foreign-toplevel-list,
-    wlr-data-control, ext-data-control, primary-selection and data_device;
+    wlr-data-control, ext-data-control, primary-selection and data_device,
+    client drag-and-drop with icon rendering, `wlr-screencopy-v1` and
+    `ext-image-copy-capture-v1` (wl_shm output capture with cursor option),
+    `wp_presentation`, `zwp_virtual_keyboard_v1` and
+    `zwlr_virtual_pointer_v1`;
   - input: keyboard, pointer (absolute + relative motion), touch, scroll,
     touchpad gestures passed through grabs, client cursor images, pointer
     locks, keyboard shortcuts inhibitors, and session-lock input blocking;
@@ -179,9 +183,11 @@ NixOS: `nix develop`, `nix build`, or import `nixosModules.aquawm` and set
 - Fractional-scale/viewporter globals are advertised but the compositor still
   drives a single logical scale of 1.0 (no scaling config/HiDPI layout yet);
   linux-dmabuf exposes a v3 format global without v4 per-surface feedback.
-- Drag-and-drop, screen capture (`wlr-screencopy` / image-copy-capture), IME
-  (text-input/input-method), virtual pointer/keyboard, gamma control and
-  tablet input are not implemented yet.
+- Screen capture supports `wl_shm` buffers only (no linux-dmabuf capture);
+  X11 drag-and-drop (XDnD) is not bridged to Wayland DnD. IME
+  (text-input/input-method), gamma control and tablet input are not
+  implemented yet. Presentation feedback is emitted for toplevel/layer/lock
+  surfaces on each composed frame.
 - Window rules are evaluated at first commit and re-evaluated when
   app_id/class/title or config rules change. Removing a workspace rule leaves
   the window on its current workspace instead of restoring the previous one.

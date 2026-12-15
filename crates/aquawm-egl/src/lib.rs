@@ -9,6 +9,9 @@
 //!   it through calloop's lifecycle.
 //! * (added in the real-hardware stage) EGL/GLES initialization through
 //!   Smithay's `EGLDisplay::new` / `GlesRenderer::new`.
+//! * Copying readback pixels into a client `wl_shm` buffer (screencopy). The
+//!   borrow of the shared mapping is confined to Smithay's callback and all
+//!   bounds are checked before copying.
 //!
 //! Every public item here is safe; every unsafe block is minimal, documented,
 //! and confined to this crate.
@@ -21,6 +24,8 @@ use calloop::{EventSource, Interest, Mode, Poll, PostAction, Readiness, Token, T
 use std::io;
 use std::os::fd::AsFd;
 use wayland_server::Display;
+use wayland_server::protocol::wl_buffer::WlBuffer;
+use wayland_server::protocol::wl_shm;
 
 pub use smithay::backend::egl::context::EGLContext;
 pub use smithay::backend::egl::display::EGLDisplay;
@@ -153,4 +158,75 @@ pub fn reset_framebuffer(renderer: &mut GlesRenderer) -> Result<(), GlesError> {
         }
     })?;
     Ok(())
+}
+
+/// Safely copy a tightly packed 32-bit pixel image into a client `wl_shm`
+/// buffer in `ARGB8888` / `XRGB8888` layout, honouring buffer stride/offset.
+///
+/// `pixels` is expected to be `width * height * 4` bytes. If `flipped` is
+/// true the source rows are treated as bottom-up and flipped while copying.
+/// All bounds are validated before any memory is written; the raw pointer is
+/// only used inside Smithay's callback for the duration of the borrow.
+#[allow(unsafe_code)]
+pub fn write_shm_argb(
+    buffer: &WlBuffer,
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    flipped: bool,
+) -> Result<(), String> {
+    let result = smithay::wayland::shm::with_buffer_contents_mut(buffer, |ptr, len, data| {
+        if data.width != width as i32 || data.height != height as i32 {
+            return Err("buffer dimensions do not match capture size".to_string());
+        }
+        let row_bytes = (width as usize).checked_mul(4).ok_or("size overflow")?;
+        if data.stride < row_bytes as i32 {
+            return Err("buffer stride is smaller than row size".to_string());
+        }
+        if !matches!(
+            data.format,
+            wl_shm::Format::Argb8888 | wl_shm::Format::Xrgb8888
+        ) {
+            return Err("unsupported shm buffer format".to_string());
+        }
+        let needed = pixels.len();
+        let rows = height as usize;
+        if needed < row_bytes.saturating_mul(rows) || data.offset < 0 {
+            return Err("source or buffer offset is invalid".to_string());
+        }
+        let offset = data.offset as usize;
+        let stride = data.stride as usize;
+        let last_row_start = offset
+            .checked_add(stride.saturating_mul(rows.saturating_sub(1)))
+            .ok_or("buffer offset overflow")?;
+        let end = last_row_start
+            .checked_add(row_bytes)
+            .ok_or("buffer end overflow")?;
+        if end > len {
+            return Err("buffer mapping is too small".to_string());
+        }
+        // SAFETY: `ptr` is the start of the shm pool mapping and is valid for
+        // `len` bytes for the duration of this callback. The checks above
+        // guarantee every destination row [y*stride, y*stride+row_bytes) is
+        // in bounds, and `pixels` contains at least `rows * row_bytes` bytes.
+        // The client can mutate shared memory concurrently; this is a data
+        // race inherent to the wl_shm protocol, and we only perform plain
+        // byte copies with no references escaping the callback.
+        unsafe {
+            let base = ptr.add(offset);
+            for y in 0..rows {
+                let src_y = if flipped { rows - 1 - y } else { y };
+                let src_start = src_y * row_bytes;
+                let src = pixels
+                    .get(src_start..src_start + row_bytes)
+                    .ok_or("source slice out of bounds")?;
+                std::ptr::copy_nonoverlapping(src.as_ptr(), base.add(y * stride), row_bytes);
+            }
+        }
+        Ok(())
+    });
+    match result {
+        Ok(inner) => inner,
+        Err(e) => Err(format!("cannot access shm buffer: {e}")),
+    }
 }

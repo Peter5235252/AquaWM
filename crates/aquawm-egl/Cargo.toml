@@ -8,6 +8,6 @@ rust-version.workspace = true
 [dependencies]
 calloop = "0.14"
 wayland-server = "0.31"
-smithay = { version = "0.7", default-features = false, features = ["renderer_gl", "backend_gbm"] }
+smithay = { version = "0.7", default-features = false, features = ["renderer_gl", "backend_gbm", "wayland_frontend"] }
 
 [lints]

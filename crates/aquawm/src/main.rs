@@ -2,10 +2,13 @@
 
 mod grabs;
 mod handlers;
+mod imagecopy;
 mod input;
 mod render;
+mod screencopy;
 mod state;
 mod udev;
+mod virtual_input;
 mod winit_backend;
 
 use aquawm_config::{ConfigProgram, default_socket_path};

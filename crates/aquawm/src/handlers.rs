@@ -15,6 +15,7 @@ use smithay::reexports::wayland_server::backend::{
 };
 use smithay::reexports::wayland_server::protocol::wl_buffer;
 use smithay::reexports::wayland_server::protocol::wl_output::WlOutput;
+use smithay::reexports::wayland_server::protocol::wl_data_source::WlDataSource;
 use smithay::reexports::wayland_server::protocol::wl_seat;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::reexports::wayland_server::{Client, Resource};
@@ -235,7 +236,23 @@ impl DataDeviceHandler for AquaWM {
     }
 }
 
-impl ClientDndGrabHandler for AquaWM {}
+impl ClientDndGrabHandler for AquaWM {
+    fn started(
+        &mut self,
+        _source: Option<WlDataSource>,
+        icon: Option<WlSurface>,
+        _seat: Seat<Self>,
+    ) {
+        debug!(has_icon = icon.is_some(), "client drag-and-drop started");
+        self.dnd_icon = icon;
+    }
+
+    fn dropped(&mut self, _target: Option<WlSurface>, validated: bool, _seat: Seat<Self>) {
+        debug!(validated, "client drag-and-drop ended");
+        self.dnd_icon = None;
+    }
+}
+
 impl ServerDndGrabHandler for AquaWM {}
 
 impl OutputHandler for AquaWM {}
@@ -878,6 +895,8 @@ smithay::delegate_xdg_decoration!(AquaWM);
 smithay::delegate_relative_pointer!(AquaWM);
 smithay::delegate_pointer_constraints!(AquaWM);
 smithay::delegate_session_lock!(AquaWM);
+smithay::delegate_virtual_keyboard_manager!(AquaWM);
+smithay::delegate_presentation!(AquaWM);
 smithay::delegate_shm!(AquaWM);
 smithay::delegate_seat!(AquaWM);
 smithay::delegate_data_device!(AquaWM);

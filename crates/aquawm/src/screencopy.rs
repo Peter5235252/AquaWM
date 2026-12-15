@@ -1,0 +1,258 @@
+//! `zwlr_screencopy_manager_v1` (version 2) implementation.
+//!
+//! Captures are queued here and serviced by the renderer at the end of the
+//! next rendered frame (see `render::process_screencopies`). Only `wl_shm`
+//! buffers in `ARGB8888`/`XRGB8888` layout are advertised.
+
+use crate::state::AquaWM;
+use smithay::reexports::wayland_protocols_wlr::screencopy::v1::server::{
+    zwlr_screencopy_frame_v1::{self, ZwlrScreencopyFrameV1},
+    zwlr_screencopy_manager_v1::{self, ZwlrScreencopyManagerV1},
+};
+use smithay::reexports::wayland_server::{
+    Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource,
+    backend::GlobalId,
+    protocol::{wl_buffer::WlBuffer, wl_shm},
+};
+use smithay::utils::{Logical, Rectangle, Size};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+pub struct ScreencopyState {
+    #[allow(dead_code)]
+    global: GlobalId,
+}
+
+pub struct FrameData {
+    pub region: Rectangle<i32, Logical>,
+    pub overlay_cursor: bool,
+    pub used: AtomicBool,
+}
+
+pub struct PendingScreencopy {
+    pub frame: ZwlrScreencopyFrameV1,
+    pub buffer: WlBuffer,
+    pub region: Rectangle<i32, Logical>,
+    pub overlay_cursor: bool,
+    pub with_damage: bool,
+}
+
+/// Convert a protocol `WlOutput` into the compositor's logical output size.
+pub fn output_size(state: &AquaWM) -> Size<i32, Logical> {
+    state
+        .output
+        .current_mode()
+        .map(|mode| (mode.size.w, mode.size.h).into())
+        .unwrap_or_else(|| (1280, 800).into())
+}
+
+fn clipped_region(
+    output: Size<i32, Logical>,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> Rectangle<i32, Logical> {
+    let x0 = x.max(0).min(output.w.max(0));
+    let y0 = y.max(0).min(output.h.max(0));
+    let x1 = (x.saturating_add(width.max(0))).max(0).min(output.w.max(0));
+    let y1 = (y.saturating_add(height.max(0)))
+        .max(0)
+        .min(output.h.max(0));
+    Rectangle::new((x0, y0).into(), ((x1 - x0).max(0), (y1 - y0).max(0)).into())
+}
+
+fn send_shm_buffer_event(frame: &ZwlrScreencopyFrameV1, region: Rectangle<i32, Logical>) {
+    let width = region.size.w.max(0) as u32;
+    let height = region.size.h.max(0) as u32;
+    frame.buffer(
+        wl_shm::Format::Argb8888,
+        width,
+        height,
+        width.saturating_mul(4),
+    );
+}
+
+impl ScreencopyState {
+    pub fn new(dh: &DisplayHandle) -> Self {
+        let global = dh.create_global::<AquaWM, ZwlrScreencopyManagerV1, _>(2, ());
+        Self { global }
+    }
+}
+
+impl GlobalDispatch<ZwlrScreencopyManagerV1, (), AquaWM> for ScreencopyState {
+    fn bind(
+        _state: &mut AquaWM,
+        _handle: &DisplayHandle,
+        _client: &Client,
+        resource: New<ZwlrScreencopyManagerV1>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, AquaWM>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl Dispatch<ZwlrScreencopyManagerV1, (), AquaWM> for ScreencopyState {
+    fn request(
+        state: &mut AquaWM,
+        _client: &Client,
+        _manager: &ZwlrScreencopyManagerV1,
+        request: zwlr_screencopy_manager_v1::Request,
+        _data: &(),
+        _dh: &DisplayHandle,
+        data_init: &mut DataInit<'_, AquaWM>,
+    ) {
+        match request {
+            zwlr_screencopy_manager_v1::Request::CaptureOutput {
+                frame,
+                overlay_cursor,
+                output: _output,
+            } => {
+                let out = output_size(state);
+                let region = Rectangle::from_size(out);
+                let frame = data_init.init(
+                    frame,
+                    FrameData {
+                        region,
+                        overlay_cursor: overlay_cursor != 0,
+                        used: AtomicBool::new(false),
+                    },
+                );
+                send_shm_buffer_event(&frame, region);
+            }
+            zwlr_screencopy_manager_v1::Request::CaptureOutputRegion {
+                frame,
+                overlay_cursor,
+                output: _output,
+                x,
+                y,
+                width,
+                height,
+            } => {
+                let out = output_size(state);
+                let region = clipped_region(out, x, y, width, height);
+                let frame = data_init.init(
+                    frame,
+                    FrameData {
+                        region,
+                        overlay_cursor: overlay_cursor != 0,
+                        used: AtomicBool::new(false),
+                    },
+                );
+                send_shm_buffer_event(&frame, region);
+                if region.size.w <= 0 || region.size.h <= 0 {
+                    frame.failed();
+                }
+            }
+            zwlr_screencopy_manager_v1::Request::Destroy => {}
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<ZwlrScreencopyFrameV1, FrameData, AquaWM> for ScreencopyState {
+    fn request(
+        state: &mut AquaWM,
+        _client: &Client,
+        frame: &ZwlrScreencopyFrameV1,
+        request: zwlr_screencopy_frame_v1::Request,
+        data: &FrameData,
+        _dh: &DisplayHandle,
+        _data_init: &mut DataInit<'_, AquaWM>,
+    ) {
+        match request {
+            zwlr_screencopy_frame_v1::Request::Copy { buffer } => {
+                queue_capture(state, frame, buffer, data, false);
+            }
+            zwlr_screencopy_frame_v1::Request::CopyWithDamage { buffer } => {
+                queue_capture(state, frame, buffer, data, true);
+            }
+            zwlr_screencopy_frame_v1::Request::Destroy => {
+                state
+                    .pending_screencopies
+                    .retain(|pending| pending.frame.id() != frame.id());
+            }
+            _ => {}
+        }
+    }
+}
+
+fn queue_capture(
+    state: &mut AquaWM,
+    frame: &ZwlrScreencopyFrameV1,
+    buffer: WlBuffer,
+    data: &FrameData,
+    with_damage: bool,
+) {
+    if data.used.swap(true, Ordering::SeqCst) {
+        frame.post_error(
+            zwlr_screencopy_frame_v1::Error::AlreadyUsed as u32,
+            "frame object already used for copy",
+        );
+        return;
+    }
+    if !buffer.is_alive() {
+        frame.failed();
+        return;
+    }
+    state.pending_screencopies.push(PendingScreencopy {
+        frame: frame.clone(),
+        buffer,
+        region: data.region,
+        overlay_cursor: data.overlay_cursor,
+        with_damage,
+    });
+}
+
+/// Return the capture region clipped to the output, if valid.
+pub fn valid_capture_region(
+    region: Rectangle<i32, Logical>,
+    output: Size<i32, Logical>,
+) -> Option<Rectangle<i32, Logical>> {
+    let clipped = clipped_region(
+        output,
+        region.loc.x,
+        region.loc.y,
+        region.size.w,
+        region.size.h,
+    );
+    if clipped.size.w > 0 && clipped.size.h > 0 {
+        Some(clipped)
+    } else {
+        None
+    }
+}
+
+/// Current wall-clock time as (tv_sec_hi, tv_sec_lo, tv_nsec).
+pub fn finish_capture_timeout() -> (u32, u32, u32) {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let duration = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = duration.as_secs();
+    ((secs >> 32) as u32, secs as u32, duration.subsec_nanos())
+}
+
+/// Emit the timestamped success events for a completed frame.
+pub fn finish_capture(pending: &PendingScreencopy, region: Rectangle<i32, Logical>) {
+    if pending.with_damage {
+        pending
+            .frame
+            .damage(0, 0, region.size.w as u32, region.size.h as u32);
+    }
+    pending
+        .frame
+        .flags(zwlr_screencopy_frame_v1::Flags::empty());
+    let (sec_hi, sec_lo, nsec) = finish_capture_timeout();
+    pending.frame.ready(sec_hi, sec_lo, nsec);
+}
+
+smithay::reexports::wayland_server::delegate_global_dispatch!(AquaWM: [
+    ZwlrScreencopyManagerV1: ()
+] => ScreencopyState);
+smithay::reexports::wayland_server::delegate_dispatch!(AquaWM: [
+    ZwlrScreencopyManagerV1: ()
+] => ScreencopyState);
+smithay::reexports::wayland_server::delegate_dispatch!(AquaWM: [
+    ZwlrScreencopyFrameV1: FrameData
+] => ScreencopyState);

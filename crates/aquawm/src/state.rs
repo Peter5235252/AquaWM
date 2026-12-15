@@ -1,6 +1,9 @@
 //! Core compositor state: views/tiling, configuration application, protocol
 //! request dispatch, and action handling.
 
+use crate::imagecopy::{ImageCopyCaptureState, PendingExtCapture};
+use crate::screencopy::{PendingScreencopy, ScreencopyState};
+use crate::virtual_input::VirtualPointerManagerState;
 use aquawm_config::{
     ClientId, ConfigProgram, ReloadSource, ServiceEvent, ServiceHandle, ServiceOptions,
     validate_apply_params,
@@ -31,6 +34,7 @@ use smithay::input::{Seat, SeatState};
 use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
 use smithay::reexports::calloop::channel;
 use smithay::reexports::calloop::{EventLoop, LoopHandle, LoopSignal};
+use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
 use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{IsAlive, Logical, Point, SERIAL_COUNTER, Size, Transform};
@@ -43,6 +47,7 @@ use smithay::wayland::idle_inhibit::IdleInhibitManagerState;
 use smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState;
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::pointer_constraints::PointerConstraintsState;
+use smithay::wayland::presentation::{PresentationFeedbackCachedState, PresentationState, Refresh};
 use smithay::wayland::relative_pointer::RelativePointerManagerState;
 use smithay::wayland::seat::WaylandFocus;
 use smithay::wayland::selection::SelectionTarget;
@@ -59,6 +64,7 @@ use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
 use smithay::wayland::shell::xdg::{ToplevelSurface, XdgShellState, XdgToplevelSurfaceData};
 use smithay::wayland::shm::ShmState;
 use smithay::wayland::viewporter::ViewporterState;
+use smithay::wayland::virtual_keyboard::VirtualKeyboardManagerState;
 use smithay::wayland::xdg_activation::XdgActivationState;
 use smithay::wayland::xwayland_shell::XWaylandShellState;
 use smithay::xwayland::{X11Surface, X11Wm};
@@ -276,6 +282,16 @@ pub struct AquaWM {
     pub vrr_active: bool,
     /// Which way each selection target is currently bridged (clipboard, primary).
     pub selection_owner: [SelectionOwner; 2],
+    /// Active drag-and-drop icon surface, if a client drag is in progress.
+    pub dnd_icon: Option<WlSurface>,
+    pub screencopy_state: ScreencopyState,
+    pub pending_screencopies: Vec<PendingScreencopy>,
+    pub image_copy_capture_state: ImageCopyCaptureState,
+    pub pending_ext_captures: Vec<PendingExtCapture>,
+    pub virtual_pointer_manager_state: VirtualPointerManagerState,
+    pub virtual_keyboard_manager_state: VirtualKeyboardManagerState,
+    pub presentation_state: PresentationState,
+    pub presentation_seq: u64,
 }
 
 fn toplevel_meta(toplevel: &ToplevelSurface) -> (String, String) {
@@ -418,6 +434,12 @@ impl AquaWM {
         let relative_pointer_manager_state = RelativePointerManagerState::new::<Self>(dh);
         let pointer_constraints_state = PointerConstraintsState::new::<Self>(dh);
         let session_lock_state = SessionLockManagerState::new::<Self, _>(dh, |_| true);
+        let screencopy_state = ScreencopyState::new(dh);
+        let image_copy_capture_state = ImageCopyCaptureState::new(dh);
+        let virtual_pointer_manager_state = VirtualPointerManagerState::new(dh);
+        let virtual_keyboard_manager_state =
+            VirtualKeyboardManagerState::new::<Self, _>(dh, |_| true);
+        let presentation_state = PresentationState::new::<Self>(dh, 1);
         let xdg_shell_state = XdgShellState::new::<Self>(dh);
         let shm_state = ShmState::new::<Self>(dh, vec![]);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(dh);
@@ -577,6 +599,15 @@ impl AquaWM {
             closing: Vec::new(),
             vrr_active: false,
             selection_owner: [SelectionOwner::None; 2],
+            dnd_icon: None,
+            screencopy_state,
+            pending_screencopies: Vec::new(),
+            image_copy_capture_state,
+            pending_ext_captures: Vec::new(),
+            virtual_pointer_manager_state,
+            virtual_keyboard_manager_state,
+            presentation_state,
+            presentation_seq: 0,
         })
     }
 
@@ -1558,6 +1589,62 @@ impl AquaWM {
             width: v.w,
             height: v.h,
         })
+    }
+
+    /// Send `wp_presentation.feedback` presented events for surfaces that
+    /// requested feedback during the last commit.
+    pub fn present_presentation_feedback(&mut self) {
+        let mut callbacks = Vec::new();
+        let mut surfaces: Vec<WlSurface> = Vec::new();
+        for view in &self.views {
+            if let Some(surface) = view.window.wl_surface() {
+                surfaces.push(surface.into_owned());
+            }
+        }
+        {
+            let map = layer_map_for_output(&self.output);
+            for layer in map.layers() {
+                surfaces.push(layer.wl_surface().clone());
+            }
+        }
+        for (surface, _) in self.lock_surfaces.iter().map(|(s, _)| (s.wl_surface(), ())) {
+            surfaces.push(surface.clone());
+        }
+        for surface in &surfaces {
+            let mut taken = Vec::new();
+            with_states(surface, |states| {
+                let mut cached = states.cached_state.get::<PresentationFeedbackCachedState>();
+                let current = cached.current();
+                taken = std::mem::take(&mut current.callbacks);
+            });
+            callbacks.extend(taken);
+        }
+        if callbacks.is_empty() {
+            return;
+        }
+        self.presentation_seq = self.presentation_seq.wrapping_add(1);
+        let seq = self.presentation_seq;
+        let time = self.start_time.elapsed();
+        let refresh = self
+            .output
+            .current_mode()
+            .filter(|mode| mode.refresh > 0)
+            .map(|mode| {
+                Refresh::fixed(std::time::Duration::from_secs_f64(
+                    1000.0 / mode.refresh as f64,
+                ))
+            })
+            .unwrap_or(Refresh::Unknown);
+        let output = self.output.clone();
+        for feedback in callbacks {
+            feedback.presented(
+                &output,
+                time,
+                refresh,
+                seq,
+                wp_presentation_feedback::Kind::Vsync,
+            );
+        }
     }
 
     pub fn notify(&self, event: Event) {

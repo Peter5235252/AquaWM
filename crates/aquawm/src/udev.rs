@@ -521,6 +521,7 @@ pub(crate) fn render_hardware(data: &mut CalloopData) {
         }
         state.space.refresh();
         state.popups.cleanup();
+        state.present_presentation_feedback();
         let _ = state.display_handle.flush_clients();
     }
     if needs_animation_tick && data.state.has_running_animations() {

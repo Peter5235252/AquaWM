@@ -1,6 +1,8 @@
 //! Output rendering: wallpaper, layer-shell surfaces, rounded/translucent
 //! windows, blurred backdrop, borders, shadows, warning bar, and cursor.
 
+use crate::imagecopy::{PendingExtCapture, fail_ext_capture, finish_ext_capture};
+use crate::screencopy::{PendingScreencopy, finish_capture, valid_capture_region};
 use crate::state::{AquaWM, CursorStatus};
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
@@ -16,9 +18,12 @@ use smithay::backend::renderer::gles::{
     UniformName, UniformType, UniformValue,
 };
 use smithay::backend::renderer::utils::{CommitCounter as ElementCommitCounter, OpaqueRegions};
-use smithay::backend::renderer::{Bind, Color32F, Frame, Offscreen, Renderer, Texture};
+use smithay::backend::renderer::{
+    Bind, Color32F, ExportMem, Frame, Offscreen, Renderer, Texture, TextureMapping,
+};
 use smithay::desktop::{LayerSurface as DesktopLayerSurface, PopupManager, layer_map_for_output};
 use smithay::input::pointer::CursorImageStatus;
+use smithay::reexports::wayland_server::Resource;
 use smithay::utils::{
     Buffer as BufferCoord, IsAlive, Logical, Physical, Point, Rectangle, Scale, Size, Transform,
 };
@@ -556,6 +561,122 @@ fn render_layer_group(
             Kind::Unspecified,
         );
         elements.extend(els.into_iter().map(OutputElement::Surface));
+    }
+}
+
+fn copy_capture_to_buffer(
+    renderer: &mut GlesRenderer,
+    texture: &GlesTexture,
+    region: Rectangle<i32, Logical>,
+    buffer: &smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer,
+) -> Result<(), String> {
+    let read_region = Rectangle::<i32, BufferCoord>::new(
+        (region.loc.x, region.loc.y).into(),
+        (region.size.w, region.size.h).into(),
+    );
+    let mapping = renderer
+        .copy_texture(texture, read_region, Fourcc::Argb8888)
+        .map_err(|e| format!("readback failed: {e}"))?;
+    let flipped = mapping.flipped();
+    let width = mapping.width();
+    let height = mapping.height();
+    let result = match renderer.map_texture(&mapping) {
+        Ok(pixels) => aquawm_egl::write_shm_argb(buffer, pixels, width, height, flipped),
+        Err(e) => Err(format!("map failed: {e}")),
+    };
+    drop(mapping);
+    result
+}
+
+fn capture_snapshot(
+    renderer: &mut GlesRenderer,
+    output_size: Size<i32, Logical>,
+    elements: &[OutputElement],
+) -> Result<GlesTexture, GlesError> {
+    let phys_size = Size::<i32, Physical>::from((output_size.w.max(1), output_size.h.max(1)));
+    render_parts_to_texture(
+        renderer,
+        phys_size,
+        &[elements],
+        [0.055, 0.065, 0.09, 1.0],
+        None,
+    )
+}
+
+fn process_screencopies(
+    renderer: &mut GlesRenderer,
+    output_size: Size<i32, Logical>,
+    elements: &[OutputElement],
+    captures: Vec<PendingScreencopy>,
+) {
+    let texture = match capture_snapshot(renderer, output_size, elements) {
+        Ok(texture) => texture,
+        Err(e) => {
+            tracing::warn!("screencopy offscreen render failed: {e}");
+            for pending in captures {
+                if pending.frame.is_alive() {
+                    pending.frame.failed();
+                }
+            }
+            return;
+        }
+    };
+    for pending in captures {
+        if !pending.frame.is_alive() {
+            continue;
+        }
+        if !pending.buffer.is_alive() {
+            pending.frame.failed();
+            continue;
+        }
+        let Some(region) = valid_capture_region(pending.region, output_size) else {
+            pending.frame.failed();
+            continue;
+        };
+        match copy_capture_to_buffer(renderer, &texture, region, &pending.buffer) {
+            Ok(()) => finish_capture(&pending, region),
+            Err(e) => {
+                tracing::warn!("screencopy buffer write failed: {e}");
+                pending.frame.failed();
+            }
+        }
+    }
+}
+
+fn process_ext_captures(
+    renderer: &mut GlesRenderer,
+    output_size: Size<i32, Logical>,
+    elements: &[OutputElement],
+    captures: Vec<PendingExtCapture>,
+) {
+    let texture = match capture_snapshot(renderer, output_size, elements) {
+        Ok(texture) => texture,
+        Err(e) => {
+            tracing::warn!("image-copy capture offscreen render failed: {e}");
+            for pending in captures {
+                if pending.frame.is_alive() {
+                    fail_ext_capture(&pending);
+                }
+            }
+            return;
+        }
+    };
+    let region = Rectangle::<i32, Logical>::from_size(output_size);
+    for pending in captures {
+        if !pending.frame.is_alive() {
+            continue;
+        }
+        if !pending.buffer.is_alive() {
+            fail_ext_capture(&pending);
+            continue;
+        }
+        match copy_capture_to_buffer(renderer, &texture, region, &pending.buffer) {
+            Ok(()) => finish_ext_capture(&pending, region.size.w, region.size.h),
+            Err(e) => {
+                tracing::warn!("image-copy capture buffer write failed: {e}");
+                fail_ext_capture(&pending);
+            }
+        }
     }
 }
 
@@ -1165,11 +1286,46 @@ pub fn build_output_elements(
         }
     }
 
+    // Captures that do not want the cursor composited are serviced before
+    // the cursor/drag-icon are appended to the element list.
+    let mut overlay_captures = Vec::new();
+    if !state.pending_screencopies.is_empty() {
+        let captures = std::mem::take(&mut state.pending_screencopies);
+        let (without_cursor, with_cursor): (Vec<_>, Vec<_>) =
+            captures.into_iter().partition(|c| !c.overlay_cursor);
+        if !without_cursor.is_empty() {
+            process_screencopies(renderer, output_size, &elements, without_cursor);
+        }
+        overlay_captures = with_cursor;
+    }
+    let mut ext_overlay_captures = Vec::new();
+    if !state.pending_ext_captures.is_empty() {
+        let captures = std::mem::take(&mut state.pending_ext_captures);
+        let (without_cursor, with_cursor): (Vec<_>, Vec<_>) =
+            captures.into_iter().partition(|c| !c.paint_cursors);
+        if !without_cursor.is_empty() {
+            process_ext_captures(renderer, output_size, &elements, without_cursor);
+        }
+        ext_overlay_captures = with_cursor;
+    }
+
     // Software cursor at the pointer location.
     let cursor_loc = Point::<f64, Physical>::from((
         state.pointer_location.x * scale_val,
         state.pointer_location.y * scale_val,
     ));
+    // Drag-and-drop icon follows the cursor above normal surfaces.
+    if let Some(icon) = &state.dnd_icon {
+        let els: Vec<WaylandSurfaceRenderElement<GlesRenderer>> = render_elements_from_surface_tree(
+            renderer,
+            icon,
+            cursor_loc.to_i32_round(),
+            scale,
+            1.0,
+            Kind::Cursor,
+        );
+        elements.extend(els.into_iter().map(OutputElement::Surface));
+    }
     match &state.cursor_status {
         _ if state.locked => {}
         CursorStatus::Hidden => {}
@@ -1199,6 +1355,13 @@ pub fn build_output_elements(
                 elements.push(OutputElement::Memory(el));
             }
         }
+    }
+
+    if !overlay_captures.is_empty() {
+        process_screencopies(renderer, output_size, &elements, overlay_captures);
+    }
+    if !ext_overlay_captures.is_empty() {
+        process_ext_captures(renderer, output_size, &elements, ext_overlay_captures);
     }
 
     // Smithay's damage tracker expects render elements in front-to-back

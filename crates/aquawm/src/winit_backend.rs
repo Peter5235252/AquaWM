@@ -96,6 +96,7 @@ pub fn init_winit(
                     if let Err(e) = backend.submit(Some(&[damage])) {
                         warn!("winit backend submit failed: {e}");
                     }
+                    state.present_presentation_feedback();
 
                     let elapsed = state.start_time.elapsed();
                     let output = state.output.clone();
