@@ -40,11 +40,17 @@ configuration protocol and a built-in effects/decorations pipeline.
   - XWayland with an X11 WM (`X11Wm`/`XwmHandler`) sharing the same tiling,
     float, fullscreen, workspace and rule flows;
   - rendering pipeline: cover-fit wallpaper, background/bottom/top/overlay
-    layer-shell surfaces, tiled/floating windows with configurable opacity,
-    focus borders, floating-window drop shadows, fallback warning bar,
-    software cursor (client cursor images supported);
-  - animations: eased window position interpolation on layout changes;
-  - VRR toggling on DRM output (`vrr = 1` always, `2` fullscreen-only).
+    layer-shell surfaces, rounded-corner windows (offscreen texture +
+    signed-distance shader), rounded focus borders, floating-window drop
+    shadows, configurable window opacity, frosted-glass backdrop blur
+    (multi-pass blur of the background/wallpaper and lower layers),
+    fallback warning bar, software cursor (client cursor images supported);
+  - animations: eased window move interpolation, window open fade, and
+    workspace-switch slide/fade;
+  - outputs: DRM fixed modes from `config.outputs` (listed modes preferred,
+    exact connector name then wildcard, omitted fields fall back to preferred;
+    unknown modes fall back to preferred) and VRR toggling (`vrr = 1` always,
+    `2` fullscreen-only).
 - `examples/` — config programs in Python (`config.py`, `config.sh`), a raw
   JSON snapshot (`config.json`), and a Rust example in
   `crates/aquawm-proto/examples/rust_config.rs`.
@@ -116,14 +122,13 @@ NixOS: `nix develop`, `nix build`, or import `nixosModules.aquawm` and set
 
 - Tiling still assumes a single output (as in the original). Hardware backend
   handles one GPU/output and does not yet hotplug outputs dynamically.
-- Hardware output fixed modes from `config.outputs` are not applied yet;
-  preferred mode is used. VRR toggling is implemented.
-- Rounded corners and backdrop blur appear in the config schema and validate,
-  but the renderer currently draws square corners and does not implement
-  blur. Shadows, borders, opacity, wallpaper, warning bar, cursor and
-  position animations are implemented.
-- Workspace-switch and open/close fade animations are validated but not yet
-  animated (window move interpolation is).
+- Hardware udev/DRM backend has not been runtime-verified on a TTY/KMS
+  session from inside a running desktop session; it needs a manual bare-metal
+  test. It handles one GPU/output at a time, ignores hotplugged outputs, and
+  falls back to the preferred driver-listed mode when a configured mode is
+  not offered by the driver (it never synthesizes custom modes).
+- Window close fade is not animated (the surface is destroyed by the client
+  before a fade could render); open fade and workspace-switch slide/fade are.
 - XWayland is spawned eagerly at startup (idle until an X11 client connects)
   rather than lazily on first X connection; X11 clipboard selection bridging
   is not wired.

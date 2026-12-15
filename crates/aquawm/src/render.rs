@@ -1,37 +1,377 @@
-//! Output rendering: ordered render elements for wallpaper, layer-shell
-//! surfaces, windows, decorations, warning bar, and cursor.
+//! Output rendering: wallpaper, layer-shell surfaces, rounded/translucent
+//! windows, blurred backdrop, borders, shadows, warning bar, and cursor.
 
 use crate::state::{AquaWM, CursorStatus};
+use smithay::backend::allocator::Fourcc;
 use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
 use smithay::backend::renderer::element::solid::SolidColorRenderElement;
 use smithay::backend::renderer::element::surface::{
     WaylandSurfaceRenderElement, render_elements_from_surface_tree,
 };
-use smithay::backend::renderer::element::{Kind, render_elements};
-use smithay::backend::renderer::gles::GlesRenderer;
-use smithay::backend::renderer::utils::CommitCounter;
-use smithay::backend::renderer::{ImportAll, ImportMem};
+use smithay::backend::renderer::element::texture::{TextureBuffer, TextureRenderElement};
+use smithay::backend::renderer::element::{AsRenderElements, Element, Id, Kind, RenderElement};
+use smithay::backend::renderer::gles::element::{PixelShaderElement, TextureShaderElement};
+use smithay::backend::renderer::gles::{
+    GlesError, GlesFrame, GlesPixelProgram, GlesRenderer, GlesTexProgram, GlesTexture, Uniform,
+    UniformName, UniformType, UniformValue,
+};
+use smithay::backend::renderer::utils::{CommitCounter as ElementCommitCounter, OpaqueRegions};
+use smithay::backend::renderer::{Bind, Color32F, Frame, Offscreen, Renderer, Texture};
 use smithay::desktop::{LayerSurface as DesktopLayerSurface, layer_map_for_output};
 use smithay::input::pointer::CursorImageStatus;
-use smithay::utils::{IsAlive, Logical, Physical, Point, Rectangle, Scale, Size};
+use smithay::utils::{
+    Buffer as BufferCoord, IsAlive, Logical, Physical, Point, Rectangle, Scale, Size, Transform,
+};
 use smithay::wayland::shell::wlr_layer::Layer as WlrLayer;
 
-render_elements! {
-    pub OutputElement<R> where R: ImportAll + ImportMem;
-    Surface=WaylandSurfaceRenderElement<R>,
-    Memory=MemoryRenderBufferRenderElement<R>,
-    Solid=SolidColorRenderElement,
+#[derive(Default)]
+pub struct ShaderCache {
+    pub rounded: Option<GlesTexProgram>,
+    pub blur: Option<GlesTexProgram>,
+    pub border: Option<GlesPixelProgram>,
 }
 
-impl<R: ImportAll + ImportMem> std::fmt::Debug for OutputElement<R> {
+const ROUNDED_SHADER: &str = r#"
+//_DEFINES_
+precision mediump float;
+uniform sampler2D tex;
+uniform float alpha;
+uniform vec2 size;
+uniform float radius;
+varying vec2 v_coords;
+
+void main() {
+    vec4 color = texture2D(tex, v_coords) * alpha;
+    vec2 p = v_coords * size;
+    vec2 half_size = size * 0.5;
+    float r = min(radius, min(half_size.x, half_size.y));
+    vec2 q = abs(p - half_size) - (half_size - vec2(r));
+    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+    float aa = clamp(0.5 - d, 0.0, 1.0);
+    gl_FragColor = color * aa;
+}
+"#;
+
+const BLUR_SHADER: &str = r#"
+//_DEFINES_
+precision mediump float;
+uniform sampler2D tex;
+uniform float alpha;
+uniform vec2 texel_size;
+uniform float radius;
+varying vec2 v_coords;
+
+void main() {
+    vec2 off = texel_size * max(radius, 0.5);
+    vec2 diag = off * 0.7071;
+    vec4 c = texture2D(tex, v_coords) * 0.25;
+    c += texture2D(tex, v_coords + vec2(off.x, 0.0)) * 0.125;
+    c += texture2D(tex, v_coords - vec2(off.x, 0.0)) * 0.125;
+    c += texture2D(tex, v_coords + vec2(0.0, off.y)) * 0.125;
+    c += texture2D(tex, v_coords - vec2(0.0, off.y)) * 0.125;
+    c += texture2D(tex, v_coords + vec2(diag.x, diag.y)) * 0.0625;
+    c += texture2D(tex, v_coords + vec2(-diag.x, diag.y)) * 0.0625;
+    c += texture2D(tex, v_coords + vec2(diag.x, -diag.y)) * 0.0625;
+    c += texture2D(tex, v_coords - vec2(diag.x, diag.y)) * 0.0625;
+    gl_FragColor = c * alpha;
+}
+"#;
+
+const BORDER_SHADER: &str = r#"
+precision mediump float;
+varying vec2 v_coords;
+uniform vec2 size;
+uniform float alpha;
+uniform float radius;
+uniform float border;
+uniform vec4 color;
+
+void main() {
+    vec2 p = v_coords * size;
+    vec2 half_size = size * 0.5;
+    float r = min(radius, min(half_size.x, half_size.y));
+    vec2 q = abs(p - half_size) - (half_size - vec2(r));
+    float d = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+    float outer = smoothstep(0.5, -0.5, d);
+    float inner = smoothstep(0.5, -0.5, d + border);
+    float ring = outer - inner;
+    gl_FragColor = vec4(color.rgb, color.a * ring) * alpha;
+}
+"#;
+
+pub enum OutputElement {
+    Surface(WaylandSurfaceRenderElement<GlesRenderer>),
+    Memory(MemoryRenderBufferRenderElement<GlesRenderer>),
+    Solid(SolidColorRenderElement),
+    Texture(TextureRenderElement<GlesTexture>),
+    Shader(TextureShaderElement),
+    Pixel(PixelShaderElement),
+}
+
+impl std::fmt::Debug for OutputElement {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Surface(arg0) => f.debug_tuple("Surface").field(arg0).finish(),
-            Self::Memory(arg0) => f.debug_tuple("Memory").field(arg0).finish(),
-            Self::Solid(arg0) => f.debug_tuple("Solid").field(arg0).finish(),
-            Self::_GenericCatcher(arg0) => f.debug_tuple("_GenericCatcher").field(arg0).finish(),
+            Self::Surface(e) => f.debug_tuple("Surface").field(e).finish(),
+            Self::Memory(e) => f.debug_tuple("Memory").field(e).finish(),
+            Self::Solid(e) => f.debug_tuple("Solid").field(e).finish(),
+            Self::Texture(e) => f.debug_tuple("Texture").field(e).finish(),
+            Self::Shader(e) => f.debug_tuple("Shader").field(e).finish(),
+            Self::Pixel(e) => f.debug_tuple("Pixel").field(e).finish(),
         }
     }
+}
+
+impl Element for OutputElement {
+    fn id(&self) -> &Id {
+        match self {
+            Self::Surface(e) => e.id(),
+            Self::Memory(e) => e.id(),
+            Self::Solid(e) => e.id(),
+            Self::Texture(e) => e.id(),
+            Self::Shader(e) => e.id(),
+            Self::Pixel(e) => e.id(),
+        }
+    }
+
+    fn current_commit(&self) -> ElementCommitCounter {
+        match self {
+            Self::Surface(e) => e.current_commit(),
+            Self::Memory(e) => e.current_commit(),
+            Self::Solid(e) => e.current_commit(),
+            Self::Texture(e) => e.current_commit(),
+            Self::Shader(e) => e.current_commit(),
+            Self::Pixel(e) => e.current_commit(),
+        }
+    }
+
+    fn location(&self, scale: Scale<f64>) -> Point<i32, Physical> {
+        match self {
+            Self::Surface(e) => e.location(scale),
+            Self::Memory(e) => e.location(scale),
+            Self::Solid(e) => e.location(scale),
+            Self::Texture(e) => e.location(scale),
+            Self::Shader(e) => e.location(scale),
+            Self::Pixel(e) => e.location(scale),
+        }
+    }
+
+    fn src(&self) -> Rectangle<f64, BufferCoord> {
+        match self {
+            Self::Surface(e) => e.src(),
+            Self::Memory(e) => e.src(),
+            Self::Solid(e) => e.src(),
+            Self::Texture(e) => e.src(),
+            Self::Shader(e) => e.src(),
+            Self::Pixel(e) => e.src(),
+        }
+    }
+
+    fn transform(&self) -> Transform {
+        match self {
+            Self::Surface(e) => e.transform(),
+            Self::Memory(e) => e.transform(),
+            Self::Solid(e) => e.transform(),
+            Self::Texture(e) => e.transform(),
+            Self::Shader(e) => e.transform(),
+            Self::Pixel(e) => e.transform(),
+        }
+    }
+
+    fn geometry(&self, scale: Scale<f64>) -> Rectangle<i32, Physical> {
+        match self {
+            Self::Surface(e) => e.geometry(scale),
+            Self::Memory(e) => e.geometry(scale),
+            Self::Solid(e) => e.geometry(scale),
+            Self::Texture(e) => e.geometry(scale),
+            Self::Shader(e) => e.geometry(scale),
+            Self::Pixel(e) => e.geometry(scale),
+        }
+    }
+
+    fn opaque_regions(&self, scale: Scale<f64>) -> OpaqueRegions<i32, Physical> {
+        match self {
+            Self::Surface(e) => e.opaque_regions(scale),
+            Self::Memory(e) => e.opaque_regions(scale),
+            Self::Solid(e) => e.opaque_regions(scale),
+            Self::Texture(e) => e.opaque_regions(scale),
+            Self::Shader(e) => e.opaque_regions(scale),
+            Self::Pixel(e) => e.opaque_regions(scale),
+        }
+    }
+
+    fn alpha(&self) -> f32 {
+        match self {
+            Self::Surface(e) => e.alpha(),
+            Self::Memory(e) => e.alpha(),
+            Self::Solid(e) => e.alpha(),
+            Self::Texture(e) => e.alpha(),
+            Self::Shader(e) => e.alpha(),
+            Self::Pixel(e) => e.alpha(),
+        }
+    }
+
+    fn kind(&self) -> Kind {
+        match self {
+            Self::Surface(e) => e.kind(),
+            Self::Memory(e) => e.kind(),
+            Self::Solid(e) => e.kind(),
+            Self::Texture(e) => e.kind(),
+            Self::Shader(e) => e.kind(),
+            Self::Pixel(e) => e.kind(),
+        }
+    }
+}
+
+impl RenderElement<GlesRenderer> for OutputElement {
+    fn draw(
+        &self,
+        frame: &mut GlesFrame<'_, '_>,
+        src: Rectangle<f64, BufferCoord>,
+        dst: Rectangle<i32, Physical>,
+        damage: &[Rectangle<i32, Physical>],
+        opaque_regions: &[Rectangle<i32, Physical>],
+    ) -> Result<(), GlesError> {
+        match self {
+            Self::Surface(e) => {
+                RenderElement::<GlesRenderer>::draw(e, frame, src, dst, damage, opaque_regions)
+            }
+            Self::Memory(e) => {
+                RenderElement::<GlesRenderer>::draw(e, frame, src, dst, damage, opaque_regions)
+            }
+            Self::Solid(e) => {
+                RenderElement::<GlesRenderer>::draw(e, frame, src, dst, damage, opaque_regions)
+            }
+            Self::Texture(e) => {
+                RenderElement::<GlesRenderer>::draw(e, frame, src, dst, damage, opaque_regions)
+            }
+            Self::Shader(e) => {
+                RenderElement::<GlesRenderer>::draw(e, frame, src, dst, damage, opaque_regions)
+            }
+            Self::Pixel(e) => {
+                RenderElement::<GlesRenderer>::draw(e, frame, src, dst, damage, opaque_regions)
+            }
+        }
+    }
+}
+
+fn ensure_rounded_shader(
+    renderer: &mut GlesRenderer,
+    cache: &mut ShaderCache,
+) -> Result<GlesTexProgram, GlesError> {
+    if let Some(program) = &cache.rounded {
+        return Ok(program.clone());
+    }
+    let program = renderer.compile_custom_texture_shader(
+        ROUNDED_SHADER,
+        &[
+            UniformName::new("size", UniformType::_2f),
+            UniformName::new("radius", UniformType::_1f),
+        ],
+    )?;
+    cache.rounded = Some(program.clone());
+    Ok(program)
+}
+
+fn ensure_blur_shader(
+    renderer: &mut GlesRenderer,
+    cache: &mut ShaderCache,
+) -> Result<GlesTexProgram, GlesError> {
+    if let Some(program) = &cache.blur {
+        return Ok(program.clone());
+    }
+    let program = renderer.compile_custom_texture_shader(
+        BLUR_SHADER,
+        &[
+            UniformName::new("texel_size", UniformType::_2f),
+            UniformName::new("radius", UniformType::_1f),
+        ],
+    )?;
+    cache.blur = Some(program.clone());
+    Ok(program)
+}
+
+fn ensure_border_shader(
+    renderer: &mut GlesRenderer,
+    cache: &mut ShaderCache,
+) -> Result<GlesPixelProgram, GlesError> {
+    if let Some(program) = &cache.border {
+        return Ok(program.clone());
+    }
+    let program = renderer.compile_custom_pixel_shader(
+        BORDER_SHADER,
+        &[
+            UniformName::new("radius", UniformType::_1f),
+            UniformName::new("border", UniformType::_1f),
+            UniformName::new("color", UniformType::_4f),
+        ],
+    )?;
+    cache.border = Some(program.clone());
+    Ok(program)
+}
+
+fn render_elements_to_texture<E: RenderElement<GlesRenderer>>(
+    renderer: &mut GlesRenderer,
+    size: Size<i32, Physical>,
+    elements: &[E],
+    clear: [f32; 4],
+) -> Result<GlesTexture, GlesError> {
+    let buf_size = Size::<i32, BufferCoord>::from((size.w, size.h));
+    let mut texture = renderer.create_buffer(Fourcc::Abgr8888, buf_size)?;
+    let full = Rectangle::from_size(size);
+    {
+        let mut target = renderer.bind(&mut texture)?;
+        let mut frame = renderer.render(&mut target, size, Transform::Normal)?;
+        frame.clear(
+            Color32F::new(clear[0], clear[1], clear[2], clear[3]),
+            &[full],
+        )?;
+        for el in elements {
+            let src = el.src();
+            let dst = el.geometry(Scale::from(1.0));
+            RenderElement::<GlesRenderer>::draw(el, &mut frame, src, dst, &[full], &[])?;
+        }
+    }
+    Ok(texture)
+}
+
+fn blur_texture(
+    renderer: &mut GlesRenderer,
+    mut current: GlesTexture,
+    size: Size<i32, Physical>,
+    passes: i32,
+    radius: f32,
+    program: &GlesTexProgram,
+) -> Result<GlesTexture, GlesError> {
+    let buf_size = Size::<i32, BufferCoord>::from((size.w, size.h));
+    let full = Rectangle::from_size(size);
+    let uniforms = [
+        Uniform::new(
+            "texel_size",
+            UniformValue::_2f(1.0 / size.w.max(1) as f32, 1.0 / size.h.max(1) as f32),
+        ),
+        Uniform::new("radius", UniformValue::_1f(radius)),
+    ];
+    for _ in 0..passes.max(1) {
+        let mut next = renderer.create_buffer(Fourcc::Abgr8888, buf_size)?;
+        {
+            let mut target = renderer.bind(&mut next)?;
+            let mut frame = renderer.render(&mut target, size, Transform::Normal)?;
+            frame.clear(Color32F::new(0.0, 0.0, 0.0, 0.0), &[full])?;
+            frame.render_texture_from_to(
+                &current,
+                Rectangle::from_size(current.size()).to_f64(),
+                full,
+                &[full],
+                &[],
+                Transform::Normal,
+                1.0,
+                Some(program),
+                &uniforms,
+            )?;
+        }
+        current = next;
+    }
+    Ok(current)
 }
 
 fn layer_entries(
@@ -52,7 +392,7 @@ fn render_layer_group(
     state: &AquaWM,
     layer: WlrLayer,
     scale: impl Into<Scale<f64>> + Copy,
-    elements: &mut Vec<OutputElement<GlesRenderer>>,
+    elements: &mut Vec<OutputElement>,
 ) {
     for (layer_surface, geo) in layer_entries(state, layer) {
         let loc = geo.loc.to_physical_precise_round(scale);
@@ -71,14 +411,17 @@ fn render_layer_group(
 /// Build the full ordered element list for the current output frame.
 pub fn build_output_elements(
     renderer: &mut GlesRenderer,
-    state: &AquaWM,
+    state: &mut AquaWM,
     output_size: Size<i32, Logical>,
-) -> Vec<OutputElement<GlesRenderer>> {
-    let mut elements: Vec<OutputElement<GlesRenderer>> = Vec::new();
+) -> Vec<OutputElement> {
+    let mut elements: Vec<OutputElement> = Vec::new();
     let scale_val = state.output.current_scale().fractional_scale();
     let scale = Scale::from(scale_val);
+    let opacity = state.config.effects.window_opacity.clamp(0.1, 1.0);
+    let deco = state.config.decorations.clone();
 
-    // Wallpaper: cover-fit crop from the decoded image.
+    // ----- background: wallpaper + background/bottom layer surfaces -----
+    let mut background: Vec<OutputElement> = Vec::new();
     if let Some(buffer) = &state.wallpaper.buffer {
         let iw = state.wallpaper.width.max(1) as f64;
         let ih = state.wallpaper.height.max(1) as f64;
@@ -101,15 +444,80 @@ pub fn build_output_elements(
             Some(dest),
             Kind::Unspecified,
         ) {
-            elements.push(OutputElement::Memory(el));
+            background.push(OutputElement::Memory(el));
         }
     }
+    render_layer_group(
+        renderer,
+        state,
+        WlrLayer::Background,
+        scale,
+        &mut background,
+    );
+    render_layer_group(renderer, state, WlrLayer::Bottom, scale, &mut background);
 
-    render_layer_group(renderer, state, WlrLayer::Background, scale, &mut elements);
-    render_layer_group(renderer, state, WlrLayer::Bottom, scale, &mut elements);
+    // Backdrop blur: render background to an offscreen texture, blur it over
+    // several passes, then use the blurred texture as the output background.
+    let blur_cfg = state.config.effects.blur.clone();
+    let mut blur_program: Option<GlesTexProgram> = None;
+    if blur_cfg.enabled && blur_cfg.radius > 0 {
+        match ensure_blur_shader(renderer, &mut state.shaders) {
+            Ok(program) => blur_program = Some(program),
+            Err(e) => tracing::warn!("failed to compile blur shader: {e}"),
+        }
+    }
+    if let Some(program) = blur_program {
+        let phys_size = Size::<i32, Physical>::from((output_size.w, output_size.h));
+        match render_elements_to_texture(
+            renderer,
+            phys_size,
+            &background,
+            [0.055, 0.065, 0.09, 1.0],
+        ) {
+            Ok(tex) => {
+                match blur_texture(
+                    renderer,
+                    tex,
+                    phys_size,
+                    blur_cfg.passes,
+                    blur_cfg.radius as f32,
+                    &program,
+                ) {
+                    Ok(blurred) => {
+                        let buffer = TextureBuffer::from_texture(
+                            renderer,
+                            blurred,
+                            1,
+                            Transform::Normal,
+                            None,
+                        );
+                        let el = TextureRenderElement::from_texture_buffer(
+                            Point::<f64, Physical>::from((0.0, 0.0)),
+                            &buffer,
+                            None,
+                            None,
+                            Some(output_size),
+                            Kind::Unspecified,
+                        );
+                        elements.push(OutputElement::Texture(el));
+                    }
+                    Err(e) => {
+                        tracing::warn!("blur pass failed: {e}");
+                        elements.extend(background);
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!("background offscreen render failed: {e}");
+                elements.extend(background);
+            }
+        }
+    } else {
+        elements.extend(background);
+    }
 
-    // Soft drop shadows behind floating windows.
-    let shadow = &state.config.decorations.shadow;
+    // ----- floating window shadows -----
+    let shadow = &deco.shadow;
     if shadow.enabled && shadow.size > 0 {
         let spread = shadow.size / 2;
         let alpha = (shadow.opacity * 0.55).clamp(0.0, 1.0);
@@ -132,59 +540,233 @@ pub fn build_output_elements(
                 (view.w + spread * 2, view.h + spread).into(),
             );
             elements.push(OutputElement::Solid(SolidColorRenderElement::new(
-                smithay::backend::renderer::element::Id::new(),
+                Id::new(),
                 rect,
-                CommitCounter::default(),
+                ElementCommitCounter::default(),
                 color,
                 Kind::Unspecified,
             )));
         }
     }
 
-    // Windows from the space (tiled + floating, active workspace only).
-    let region = Rectangle::new((0, 0).into(), output_size);
-    let opacity = state.config.effects.window_opacity.clamp(0.1, 1.0);
-    let windows: Vec<WaylandSurfaceRenderElement<GlesRenderer>> = state
-        .space
-        .render_elements_for_region(renderer, &region, scale, opacity);
-    elements.extend(windows.into_iter().map(OutputElement::Surface));
-
-    // Window borders (active/inactive focus ring).
-    let deco = &state.config.decorations;
-    if deco.border_width > 0 {
-        for view in &state.views {
-            if view.workspace != state.active_workspace || !view.window.alive() {
-                continue;
+    // ----- windows (rounded corners via offscreen texture + shader) -----
+    let radius = deco.corner_radius.max(0);
+    let has_fullscreen = state
+        .views
+        .iter()
+        .any(|v| v.workspace == state.active_workspace && v.window.alive() && v.fullscreen);
+    let any_fade = state.views.iter().any(|v| {
+        v.workspace == state.active_workspace
+            && v.window.alive()
+            && !v.fullscreen
+            && v.opacity < 0.999
+    });
+    let use_rounded = (radius > 0 || any_fade) && !has_fullscreen && scale_val == 1.0;
+    if use_rounded {
+        // Rounded focus borders drawn underneath the window shader.
+        if radius > 0 && deco.border_width > 0 {
+            match ensure_border_shader(renderer, &mut state.shaders) {
+                Ok(program) => {
+                    let bw = deco.border_width;
+                    let r_outer = radius as f32 + bw as f32;
+                    for view in &state.views {
+                        if view.workspace != state.active_workspace
+                            || !view.window.alive()
+                            || view.fullscreen
+                            || view.w <= 0
+                            || view.h <= 0
+                        {
+                            continue;
+                        }
+                        let color = if state.focused == Some(view.id) {
+                            deco.active_border
+                        } else {
+                            deco.inactive_border
+                        };
+                        let area = Rectangle::<i32, Logical>::new(
+                            (view.x - bw, view.y - bw).into(),
+                            (view.w + 2 * bw, view.h + 2 * bw).into(),
+                        );
+                        let uniforms = vec![
+                            Uniform::new("radius", UniformValue::_1f(r_outer)),
+                            Uniform::new("border", UniformValue::_1f(bw as f32)),
+                            Uniform::new(
+                                "color",
+                                UniformValue::_4f(
+                                    color.r as f32 / 255.0,
+                                    color.g as f32 / 255.0,
+                                    color.b as f32 / 255.0,
+                                    color.a as f32 / 255.0,
+                                ),
+                            ),
+                        ];
+                        elements.push(OutputElement::Pixel(PixelShaderElement::new(
+                            program.clone(),
+                            area,
+                            None,
+                            1.0,
+                            uniforms,
+                            Kind::Unspecified,
+                        )));
+                    }
+                }
+                Err(e) => tracing::warn!("failed to compile border shader: {e}"),
             }
-            let color = if state.focused == Some(view.id) {
-                deco.active_border
-            } else {
-                deco.inactive_border
-            };
-            let c = smithay::backend::renderer::Color32F::new(
-                color.r as f32 / 255.0,
-                color.g as f32 / 255.0,
-                color.b as f32 / 255.0,
-                color.a as f32 / 255.0,
-            );
-            let bw = deco.border_width;
-            let (x, y, w, h) = (view.x, view.y, view.w, view.h);
-            let strips = [
-                Rectangle::<i32, Physical>::new((x, y).into(), (w, bw).into()),
-                Rectangle::<i32, Physical>::new((x, y + h - bw).into(), (w, bw).into()),
-                Rectangle::<i32, Physical>::new((x, y).into(), (bw, h).into()),
-                Rectangle::<i32, Physical>::new((x + w - bw, y).into(), (bw, h).into()),
-            ];
-            for (i, strip) in strips.into_iter().enumerate() {
-                let id = smithay::backend::renderer::element::Id::new();
-                let _ = i;
-                elements.push(OutputElement::Solid(SolidColorRenderElement::new(
-                    id,
-                    strip,
-                    CommitCounter::default(),
-                    c,
+        }
+
+        let rounded_program = if radius > 0 {
+            ensure_rounded_shader(renderer, &mut state.shaders).ok()
+        } else {
+            None
+        };
+        let active_views: Vec<(u64, i32, i32, i32, i32, f32)> = state
+            .views
+            .iter()
+            .filter(|v| {
+                v.workspace == state.active_workspace
+                    && v.window.alive()
+                    && !v.fullscreen
+                    && v.w > 0
+                    && v.h > 0
+            })
+            .map(|v| (v.id, v.x, v.y, v.w, v.h, v.opacity))
+            .collect();
+        let mut rounded_ok = true;
+        if radius > 0 && rounded_program.is_none() {
+            rounded_ok = false;
+        }
+        if rounded_ok {
+            for (id, x, y, w, h, view_opacity) in active_views {
+                let Some(idx) = state.view_index_by_id(id) else {
+                    continue;
+                };
+                let window = state.views[idx].window.clone();
+                let win_elems: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
+                    AsRenderElements::render_elements(
+                        &window,
+                        renderer,
+                        Point::<i32, Physical>::from((0, 0)),
+                        Scale::from(1.0),
+                        1.0,
+                    );
+                let phys = Size::<i32, Physical>::from((w, h));
+                let tex = match render_elements_to_texture(
+                    renderer,
+                    phys,
+                    &win_elems,
+                    [0.0, 0.0, 0.0, 0.0],
+                ) {
+                    Ok(tex) => tex,
+                    Err(e) => {
+                        tracing::warn!("window offscreen render failed: {e}");
+                        continue;
+                    }
+                };
+                let buffer = TextureBuffer::from_texture(renderer, tex, 1, Transform::Normal, None);
+                let elem_alpha = (opacity * view_opacity).clamp(0.0, 1.0);
+                let inner = TextureRenderElement::from_texture_buffer(
+                    Point::<f64, Physical>::from((x as f64, y as f64)),
+                    &buffer,
+                    Some(elem_alpha),
+                    None,
+                    Some((w, h).into()),
                     Kind::Unspecified,
-                )));
+                );
+                if radius > 0 {
+                    let uniforms = vec![
+                        Uniform::new("size", UniformValue::_2f(w as f32, h as f32)),
+                        Uniform::new("radius", UniformValue::_1f(radius as f32)),
+                    ];
+                    let Some(program) = rounded_program.clone() else {
+                        continue;
+                    };
+                    let shader = TextureShaderElement::new(inner, program, uniforms);
+                    elements.push(OutputElement::Shader(shader));
+                } else {
+                    elements.push(OutputElement::Texture(inner));
+                }
+            }
+            if radius == 0 && deco.border_width > 0 {
+                for view in &state.views {
+                    if view.workspace != state.active_workspace || !view.window.alive() {
+                        continue;
+                    }
+                    let color = if state.focused == Some(view.id) {
+                        deco.active_border
+                    } else {
+                        deco.inactive_border
+                    };
+                    let c = Color32F::new(
+                        color.r as f32 / 255.0,
+                        color.g as f32 / 255.0,
+                        color.b as f32 / 255.0,
+                        color.a as f32 / 255.0,
+                    );
+                    let bw = deco.border_width;
+                    let (x, y, w, h) = (view.x, view.y, view.w, view.h);
+                    for strip in [
+                        Rectangle::<i32, Physical>::new((x, y).into(), (w, bw).into()),
+                        Rectangle::<i32, Physical>::new((x, y + h - bw).into(), (w, bw).into()),
+                        Rectangle::<i32, Physical>::new((x, y).into(), (bw, h).into()),
+                        Rectangle::<i32, Physical>::new((x + w - bw, y).into(), (bw, h).into()),
+                    ] {
+                        elements.push(OutputElement::Solid(SolidColorRenderElement::new(
+                            Id::new(),
+                            strip,
+                            ElementCommitCounter::default(),
+                            c,
+                            Kind::Unspecified,
+                        )));
+                    }
+                }
+            }
+        } else {
+            let region = Rectangle::new((0, 0).into(), output_size);
+            let windows: Vec<WaylandSurfaceRenderElement<GlesRenderer>> = state
+                .space
+                .render_elements_for_region(renderer, &region, scale, opacity);
+            elements.extend(windows.into_iter().map(OutputElement::Surface));
+        }
+    } else {
+        // Normal (unrounded) window rendering, with optional square borders.
+        let region = Rectangle::new((0, 0).into(), output_size);
+        let windows: Vec<WaylandSurfaceRenderElement<GlesRenderer>> = state
+            .space
+            .render_elements_for_region(renderer, &region, scale, opacity);
+        elements.extend(windows.into_iter().map(OutputElement::Surface));
+        if deco.border_width > 0 {
+            for view in &state.views {
+                if view.workspace != state.active_workspace || !view.window.alive() {
+                    continue;
+                }
+                let color = if state.focused == Some(view.id) {
+                    deco.active_border
+                } else {
+                    deco.inactive_border
+                };
+                let c = smithay::backend::renderer::Color32F::new(
+                    color.r as f32 / 255.0,
+                    color.g as f32 / 255.0,
+                    color.b as f32 / 255.0,
+                    color.a as f32 / 255.0,
+                );
+                let bw = deco.border_width;
+                let (x, y, w, h) = (view.x, view.y, view.w, view.h);
+                let strips = [
+                    Rectangle::<i32, Physical>::new((x, y).into(), (w, bw).into()),
+                    Rectangle::<i32, Physical>::new((x, y + h - bw).into(), (w, bw).into()),
+                    Rectangle::<i32, Physical>::new((x, y).into(), (bw, h).into()),
+                    Rectangle::<i32, Physical>::new((x + w - bw, y).into(), (bw, h).into()),
+                ];
+                for strip in strips {
+                    elements.push(OutputElement::Solid(SolidColorRenderElement::new(
+                        Id::new(),
+                        strip,
+                        ElementCommitCounter::default(),
+                        c,
+                        Kind::Unspecified,
+                    )));
+                }
             }
         }
     }

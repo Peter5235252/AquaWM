@@ -31,12 +31,84 @@ type Exporter = GbmFramebufferExporter<DrmDeviceFd>;
 type OutputManager = DrmOutputManager<Allocator, Exporter, (), DrmDeviceFd>;
 type DrmOut = DrmOutput<Allocator, Exporter, (), DrmDeviceFd>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModeInfo {
+    pub width: i32,
+    pub height: i32,
+    pub refresh_mhz: i32,
+    pub preferred: bool,
+}
+
+/// Choose a driver-listed mode for `connector` from the config's `outputs`
+/// list (exact name wins, empty name is a wildcard). Omitted/zero fields
+/// fall back to the preferred mode; an unknown mode falls back to preferred
+/// (custom synthetic modes are avoided for driver compatibility).
+pub fn choose_mode_index(
+    modes: &[ModeInfo],
+    outputs: &[aquawm_core::config::OutputMode],
+    connector: &str,
+) -> usize {
+    if modes.is_empty() {
+        return 0;
+    }
+    let preferred_idx = modes.iter().position(|m| m.preferred).unwrap_or(0);
+    let preferred = modes[preferred_idx];
+    let mut exact = None;
+    let mut wildcard = None;
+    for out in outputs {
+        if out.name.is_empty() {
+            if wildcard.is_none() {
+                wildcard = Some(out);
+            }
+        } else if out.name == connector {
+            exact = Some(out);
+            break;
+        }
+    }
+    let Some(cfg) = exact.or(wildcard) else {
+        return preferred_idx;
+    };
+    let width = if cfg.width > 0 {
+        cfg.width
+    } else {
+        preferred.width
+    };
+    let height = if cfg.height > 0 {
+        cfg.height
+    } else {
+        preferred.height
+    };
+    let refresh = if cfg.refresh > 0.0 {
+        (cfg.refresh * 1000.0).round() as i32
+    } else {
+        preferred.refresh_mhz
+    };
+    let mut best: Option<(i32, usize)> = None;
+    for (i, mode) in modes.iter().enumerate() {
+        if mode.width != width || mode.height != height {
+            continue;
+        }
+        let diff = (mode.refresh_mhz - refresh).abs();
+        if diff > 500 {
+            continue;
+        }
+        if best.map(|(bd, _)| diff < bd).unwrap_or(true) {
+            best = Some((diff, i));
+        }
+    }
+    best.map(|(_, i)| i).unwrap_or(preferred_idx)
+}
+
 pub struct HardwareBackend {
     pub session: LibSeatSession,
     pub renderer: GlesRenderer,
     pub drm_output: DrmOut,
     pub _manager: OutputManager,
     pub crtc: crtc::Handle,
+    pub connector_name: String,
+    pub drm_modes: Vec<smithay::reexports::drm::control::Mode>,
+    pub mode_infos: Vec<ModeInfo>,
+    pub applied_mode: ModeInfo,
     pub vrr: bool,
     pub paused: bool,
 }
@@ -137,6 +209,7 @@ pub fn init_udev(
     if !added {
         return Err("no usable DRM/GPU device found".into());
     }
+    sync_output_mode(data);
     render_hardware(data);
     Ok(())
 }
@@ -169,11 +242,21 @@ fn create_and_store_hardware(
         return Err("no connected connector with modes".into());
     };
     let crtc = *resources.crtcs().first().ok_or("no CRTC available")?;
+    let name = connector_name(&connector_info);
     let mode_list = connector_info.modes().to_vec();
-    let mode_id = mode_list
+    let mode_infos: Vec<ModeInfo> = mode_list
         .iter()
-        .position(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED))
-        .unwrap_or(0);
+        .map(|m| {
+            let (w, h) = m.size();
+            ModeInfo {
+                width: w as i32,
+                height: h as i32,
+                refresh_mhz: (m.vrefresh() as i32) * 1000,
+                preferred: m.mode_type().contains(ModeTypeFlags::PREFERRED),
+            }
+        })
+        .collect();
+    let mode_id = choose_mode_index(&mode_infos, &data.state.config.outputs, &name);
     let drm_mode = mode_list[mode_id];
     let wl_mode = wl_mode_from_drm(&drm_mode);
     let planes = drm.planes(&crtc).ok();
@@ -207,10 +290,9 @@ fn create_and_store_hardware(
         render_formats,
     );
 
-    let name = connector_name(&connector_info);
     let (phys_w, phys_h) = connector_info.size().unwrap_or((0, 0));
     let output = Output::new(
-        name,
+        name.clone(),
         PhysicalProperties {
             size: (phys_w as i32, phys_h as i32).into(),
             subpixel: Subpixel::Unknown,
@@ -227,7 +309,7 @@ fn create_and_store_hardware(
         Some((0, 0).into()),
     );
 
-    let drm_output = manager.initialize_output::<GlesRenderer, OutputElement<GlesRenderer>>(
+    let drm_output = manager.initialize_output::<GlesRenderer, OutputElement>(
         crtc,
         drm_mode,
         &[connector_handle],
@@ -248,6 +330,15 @@ fn create_and_store_hardware(
         drm_output,
         _manager: manager,
         crtc,
+        connector_name: name,
+        drm_modes: mode_list,
+        mode_infos,
+        applied_mode: ModeInfo {
+            width: wl_mode.size.w,
+            height: wl_mode.size.h,
+            refresh_mhz: wl_mode.refresh,
+            preferred: false,
+        },
         vrr: false,
         paused: false,
     });
@@ -273,6 +364,62 @@ fn create_and_store_hardware(
         },
     )?;
     Ok(())
+}
+
+/// Apply configured fixed output modes from `config.outputs` to the DRM
+/// output. Called at startup and after a configuration snapshot is applied.
+pub fn sync_output_mode(data: &mut CalloopData) {
+    let Some(hw) = data.hardware.as_mut() else {
+        return;
+    };
+    if hw.paused || hw.mode_infos.is_empty() {
+        return;
+    }
+    let idx = choose_mode_index(
+        &hw.mode_infos,
+        &data.state.config.outputs,
+        &hw.connector_name,
+    );
+    let desired = hw.mode_infos[idx];
+    if desired == hw.applied_mode {
+        return;
+    }
+    let Some(mode) = hw.drm_modes.get(idx).copied() else {
+        return;
+    };
+    let result = hw.drm_output.use_mode(
+        mode,
+        &mut hw.renderer,
+        &DrmOutputRenderElements::<GlesRenderer, OutputElement>::default(),
+    );
+    match result {
+        Ok(()) => {
+            hw.applied_mode = desired;
+            let wl_mode = wl_mode_from_drm(&mode);
+            info!(
+                "output {}: applied mode {}x{}@{} mHz",
+                hw.connector_name, desired.width, desired.height, desired.refresh_mhz
+            );
+            data.state.output.change_current_state(
+                Some(wl_mode),
+                Some(Transform::Normal),
+                None,
+                None,
+            );
+            data.state.shaders.rounded = None;
+            data.state.shaders.blur = None;
+            data.state.shaders.border = None;
+            smithay::desktop::layer_map_for_output(&data.state.output).arrange();
+            data.state.arrange();
+        }
+        Err(e) => {
+            warn!(
+                "output {}: mode {}x{}@{} mHz rejected: {e}",
+                hw.connector_name, desired.width, desired.height, desired.refresh_mhz
+            );
+            hw.applied_mode = desired;
+        }
+    }
 }
 
 fn render_hardware(data: &mut CalloopData) {
@@ -345,5 +492,85 @@ fn render_hardware(data: &mut CalloopData) {
         state.space.refresh();
         state.popups.cleanup();
         let _ = state.display_handle.flush_clients();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aquawm_core::config::OutputMode;
+
+    #[test]
+    fn mode_choice_prefers_config_and_falls_back() {
+        let modes = [
+            ModeInfo {
+                width: 1920,
+                height: 1080,
+                refresh_mhz: 60_000,
+                preferred: true,
+            },
+            ModeInfo {
+                width: 2560,
+                height: 1440,
+                refresh_mhz: 144_000,
+                preferred: false,
+            },
+            ModeInfo {
+                width: 2560,
+                height: 1440,
+                refresh_mhz: 60_000,
+                preferred: false,
+            },
+        ];
+        // No config -> preferred.
+        assert_eq!(choose_mode_index(&modes, &[], "DP-1"), 0);
+        // Exact connector match with resolution + refresh.
+        let cfg = [OutputMode {
+            name: "DP-1".into(),
+            width: 2560,
+            height: 1440,
+            refresh: 144.0,
+        }];
+        assert_eq!(choose_mode_index(&modes, &cfg, "DP-1"), 1);
+        // Omitted refresh picks the closest (60 Hz exact here): both match w/h, closest to preferred refresh.
+        let cfg = [OutputMode {
+            name: "DP-1".into(),
+            width: 2560,
+            height: 1440,
+            refresh: 0.0,
+        }];
+        assert_eq!(choose_mode_index(&modes, &cfg, "DP-1"), 2);
+        // Wildcard applies when no exact connector entry exists.
+        let cfg = [OutputMode {
+            name: "".into(),
+            width: 2560,
+            height: 1440,
+            refresh: 143.9,
+        }];
+        assert_eq!(choose_mode_index(&modes, &cfg, "HDMI-A-1"), 1);
+        // Exact match wins over wildcard regardless of order.
+        let cfg = [
+            OutputMode {
+                name: "".into(),
+                width: 2560,
+                height: 1440,
+                refresh: 144.0,
+            },
+            OutputMode {
+                name: "DP-1".into(),
+                width: 1920,
+                height: 1080,
+                refresh: 60.0,
+            },
+        ];
+        assert_eq!(choose_mode_index(&modes, &cfg, "DP-1"), 0);
+        // Unknown/tiny mode falls back to preferred instead of synthesizing.
+        let cfg = [OutputMode {
+            name: "DP-1".into(),
+            width: 800,
+            height: 600,
+            refresh: 60.0,
+        }];
+        assert_eq!(choose_mode_index(&modes, &cfg, "DP-1"), 0);
     }
 }

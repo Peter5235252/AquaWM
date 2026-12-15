@@ -66,6 +66,14 @@ pub struct CompiledBinding {
 }
 
 #[derive(Clone)]
+pub struct FadeAnim {
+    pub start: Instant,
+    pub duration_ms: u32,
+    pub from: f32,
+    pub to: f32,
+}
+
+#[derive(Clone)]
 pub struct MoveAnim {
     pub start: Instant,
     pub duration_ms: u32,
@@ -92,6 +100,8 @@ pub struct ViewEntry {
     pub render_x: f32,
     pub render_y: f32,
     pub anim: Option<MoveAnim>,
+    pub opacity: f32,
+    pub fade: Option<FadeAnim>,
 }
 
 #[derive(Default)]
@@ -134,6 +144,7 @@ pub struct AquaWM {
     pub wallpaper: WallpaperCache,
     pub warnbar: WarnBarCache,
     pub cursor_buffer: MemoryRenderBuffer,
+    pub shaders: crate::render::ShaderCache,
 
     pub config: Config,
     pub config_revision: u64,
@@ -307,6 +318,7 @@ impl AquaWM {
             .insert_source(event_channel, |event, _, data: &mut crate::CalloopData| {
                 if let channel::Event::Msg(service_event) = event {
                     data.state.on_service_event(service_event);
+                    crate::udev::sync_output_mode(data);
                 }
             })
             .ok();
@@ -361,6 +373,7 @@ impl AquaWM {
             wallpaper: WallpaperCache::default(),
             warnbar: WarnBarCache::default(),
             cursor_buffer,
+            shaders: crate::render::ShaderCache::default(),
             config,
             config_revision: 0,
             config_fallback: true,
@@ -540,33 +553,107 @@ impl AquaWM {
         v.y = y;
     }
 
-    /// Advance window position animations; called once per rendered frame.
-    pub fn tick_animations(&mut self) {
+    fn start_open_fade(&mut self, idx: usize) {
+        let enabled = self.config.animations.enabled
+            && self.config.animations.window_fade
+            && self.config.animations.duration_ms > 0;
+        if enabled {
+            self.views[idx].opacity = 0.0;
+            self.views[idx].fade = Some(FadeAnim {
+                start: Instant::now(),
+                duration_ms: self.config.animations.duration_ms as u32,
+                from: 0.0,
+                to: 1.0,
+            });
+        }
+    }
+
+    /// Animate the newly active workspace in: slide each view a little from
+    /// the right and fade it in.
+    fn start_workspace_switch_animation(&mut self) {
+        let enabled = self.config.animations.enabled
+            && self.config.animations.workspace_switch
+            && self.config.animations.duration_ms > 0;
+        if !enabled {
+            return;
+        }
+        let duration = self.config.animations.duration_ms as u32;
         let now = Instant::now();
+        let active = self.active_workspace;
         let mut updates = Vec::new();
         for idx in 0..self.views.len() {
-            let Some(anim) = self.views[idx].anim.clone() else {
+            if self.views[idx].workspace != active || !self.views[idx].window.alive() {
                 continue;
-            };
-            let elapsed = now.duration_since(anim.start).as_secs_f32() * 1000.0;
-            let t = if anim.duration_ms == 0 {
-                1.0
-            } else {
-                (elapsed / anim.duration_ms as f32).clamp(0.0, 1.0)
-            };
-            let eased = 1.0 - (1.0 - t).powi(3);
-            let rx = anim.from_x + (anim.to_x - anim.from_x) * eased;
-            let ry = anim.from_y + (anim.to_y - anim.from_y) * eased;
-            self.views[idx].render_x = rx;
-            self.views[idx].render_y = ry;
-            if t >= 1.0 {
-                self.views[idx].anim = None;
-                self.views[idx].render_x = anim.to_x;
-                self.views[idx].render_y = anim.to_y;
             }
-            updates.push((idx, rx.round() as i32, ry.round() as i32));
+            let v = &mut self.views[idx];
+            let from_x = v.x as f32 + 48.0;
+            v.render_x = from_x;
+            v.render_y = v.y as f32;
+            v.anim = Some(MoveAnim {
+                start: now,
+                duration_ms: duration,
+                from_x,
+                from_y: v.y as f32,
+                to_x: v.x as f32,
+                to_y: v.y as f32,
+            });
+            v.opacity = 0.0;
+            v.fade = Some(FadeAnim {
+                start: now,
+                duration_ms: duration,
+                from: 0.0,
+                to: 1.0,
+            });
+            updates.push((idx, from_x.round() as i32, v.y));
         }
         for (idx, x, y) in updates {
+            if idx < self.views.len() && self.views[idx].mapped_in_space {
+                let window = self.views[idx].window.clone();
+                self.space.map_element(window, (x, y), false);
+            }
+        }
+    }
+
+    /// Advance window position and opacity animations; called per frame.
+    pub fn tick_animations(&mut self) {
+        let now = Instant::now();
+        let mut position_updates = Vec::new();
+        for idx in 0..self.views.len() {
+            if let Some(anim) = self.views[idx].anim.clone() {
+                let elapsed = now.duration_since(anim.start).as_secs_f32() * 1000.0;
+                let t = if anim.duration_ms == 0 {
+                    1.0
+                } else {
+                    (elapsed / anim.duration_ms as f32).clamp(0.0, 1.0)
+                };
+                let eased = 1.0 - (1.0 - t).powi(3);
+                let rx = anim.from_x + (anim.to_x - anim.from_x) * eased;
+                let ry = anim.from_y + (anim.to_y - anim.from_y) * eased;
+                self.views[idx].render_x = rx;
+                self.views[idx].render_y = ry;
+                if t >= 1.0 {
+                    self.views[idx].anim = None;
+                    self.views[idx].render_x = anim.to_x;
+                    self.views[idx].render_y = anim.to_y;
+                }
+                position_updates.push((idx, rx.round() as i32, ry.round() as i32));
+            }
+            if let Some(fade) = self.views[idx].fade.clone() {
+                let elapsed = now.duration_since(fade.start).as_secs_f32() * 1000.0;
+                let t = if fade.duration_ms == 0 {
+                    1.0
+                } else {
+                    (elapsed / fade.duration_ms as f32).clamp(0.0, 1.0)
+                };
+                let eased = 1.0 - (1.0 - t).powi(3);
+                self.views[idx].opacity = fade.from + (fade.to - fade.from) * eased;
+                if t >= 1.0 {
+                    self.views[idx].opacity = fade.to;
+                    self.views[idx].fade = None;
+                }
+            }
+        }
+        for (idx, x, y) in position_updates {
             if idx < self.views.len() && self.views[idx].mapped_in_space {
                 let window = self.views[idx].window.clone();
                 self.space.map_element(window, (x, y), false);
@@ -786,6 +873,7 @@ impl AquaWM {
         self.active_workspace = ws;
         self.focused = None;
         self.arrange();
+        self.start_workspace_switch_animation();
         let top = self.top_visible_view();
         self.focus_view(top);
         self.notify(Event::WorkspaceChanged { workspace: ws });
@@ -1106,8 +1194,11 @@ impl AquaWM {
             render_x: geometry.loc.x as f32,
             render_y: geometry.loc.y as f32,
             anim: None,
+            opacity: 1.0,
+            fade: None,
         });
         let idx = self.views.len() - 1;
+        self.start_open_fade(idx);
         self.apply_rules_to_view(idx);
         let ws = self.views[idx].workspace;
         if ws != self.active_workspace {
@@ -1282,7 +1373,11 @@ impl AquaWM {
             render_x: 0.0,
             render_y: 0.0,
             anim: None,
+            opacity: 1.0,
+            fade: None,
         });
+        let idx = self.views.len() - 1;
+        self.start_open_fade(idx);
         self.arrange();
         self.focus_view(Some(id));
         if let Some(idx) = self.view_index_by_id(id)
