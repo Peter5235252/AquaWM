@@ -96,6 +96,10 @@ configuration protocol, plus a built-in effects/decorations pipeline.
 - `examples/` — config programs in Python (`config.py`, `config.sh`), a raw
   JSON snapshot (`config.json`), and a Rust example in
   `crates/aquawm-proto/examples/rust_config.rs`.
+- `languages/` — runnable config program examples for C, C++, Rust, Zig, Go,
+  Java, Python, JavaScript, TypeScript, Perl, Ruby, PHP, Lua, Bash and Fish,
+  with a launcher/source layout and instant hot reload in every language. See
+  [`languages/README.md`](languages/README.md).
 
 ## Configuration model (any language)
 
@@ -113,9 +117,16 @@ over newline-delimited JSON.
   immediately when XWayland is disabled/unavailable).
 - One-shot programs may apply a snapshot and exit; long-running programs stay
   connected for events and re-apply on `reload_requested`.
-- Config program edits are watched with `notify`/inotify (150 ms debounce):
-  saves broadcast `reload_requested` and respawn an exited one-shot program;
-  quick crash loops are throttled with exponential backoff.
+- Config program edits are watched recursively with `notify`/inotify
+  (10 ms debounce): saving the program or any sibling source/helper file in
+  its directory tree broadcasts `reload_requested`, respawns one-shot
+  programs, and restarts running long-running programs so edits in any
+  language apply instantly. Hidden/build/cache directories and generated
+  artifacts are ignored to avoid compiler/editor reload loops; successful
+  one-shot exits are not throttled, while failing scripts/builds use
+  exponential backoff that is cleared immediately by the next source save.
+  Compiled-language examples rebuild into a hidden `.build/` directory only
+  when their source changes.
 - Methods: `apply_config`, `get_state`, `spawn`, `run_action`,
   `close_window`, `focus_window`, `move_window`, `set_window_floating`,
   `switch_workspace`, `quit`. `close_window` handles both Wayland and X11
@@ -224,9 +235,9 @@ cargo fmt --all -- --check
 
 The test suite covers core geometry/config/protocol logic including exact
 odd/even gaps, richer rules and match modes, new actions, animation curves
-and colors, config broker spawning/watching/throttling, deferred config
-program startup, CLI end-to-end flows, a Python config program, and error
-handling. Nested runtime checks also cover Wayland protocol globals,
+and colors, config broker spawning/watching/throttling, recursive source-file
+hot reload and long-running program restart, deferred config program startup,
+CLI end-to-end flows, language config programs, and error handling. Nested runtime checks also cover Wayland protocol globals,
 XWayland windows, rich rule outcomes, MRU focus restoration on close,
 per-window actions, bidirectional X11 clipboard bridging, and signal
 shutdown.

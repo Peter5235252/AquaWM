@@ -2,9 +2,13 @@
 //! unit-testable without a compositor.
 //!
 //! Editors save differently (in-place rewrite vs atomic rename), so the
-//! compositor watches the config program's directory and filters by
-//! basename. A save bursts several events; only completion-ish ones for our
-//! file arm the debounce timer.
+//! compositor watches the config program's directory tree and ignores only
+//! transient editor/build artifacts. This lets source edits in any language
+//! (beside a wrapper or directly in an interpreted config program) trigger a
+//! reload.
+
+use std::ffi::OsStr;
+use std::path::{Component, Path};
 
 /// Linux inotify event masks used by the reload filter.
 pub const IN_CLOSE_WRITE: u32 = 0x0000_0008;
@@ -27,12 +31,70 @@ pub fn should_reload(mask: u32, name: &str, watched_basename: &str) -> bool {
     (mask & save_events) != 0
 }
 
-/// Debounce delay: coalesce a save burst into one reload.
-pub const CONFIG_RELOAD_DEBOUNCE_MS: u64 = 150;
+const IGNORED_DIRS: &[&str] = &[
+    "target",
+    "node_modules",
+    ".git",
+    "__pycache__",
+    ".cache",
+    ".venv",
+    "venv",
+    "build",
+    "dist",
+    "out",
+];
+
+const IGNORED_EXTENSIONS: &[&str] = &[
+    "txt", "log", "out", "lock", "sock", "pid", "tmp", "temp", "swp", "swx", "swo", "bak", "orig",
+    "rej", "o", "a", "so", "dylib", "dll", "class", "jar", "pyc", "pyo", "wasm", "png", "jpg",
+    "jpeg", "gif", "webp", "bmp", "ico", "pdf", "mp3", "mp4", "db", "sqlite", "cache",
+];
+
+/// True when a file-system event path should trigger a reload. The config
+/// program itself always matters; sibling source files in any language matter
+/// unless they are hidden/temp files, generated output, or under build/cache
+/// directories relative to `watch_root`.
+pub fn path_is_relevant(path: &Path, watch_root: &Path, program_basename: Option<&OsStr>) -> bool {
+    let Some(file_name) = path.file_name() else {
+        return false;
+    };
+    let relative = path.strip_prefix(watch_root).unwrap_or(path);
+    for component in relative.components() {
+        if let Component::Normal(dir) = component
+            && dir
+                .to_str()
+                .is_some_and(|d| d.starts_with('.') || IGNORED_DIRS.contains(&d))
+        {
+            return false;
+        }
+    }
+    if program_basename.is_some_and(|basename| basename == file_name) {
+        return true;
+    }
+    let Some(name) = file_name.to_str() else {
+        return true;
+    };
+    if name.starts_with('.') || name.ends_with('~') {
+        return false;
+    }
+    if let Some(ext) = Path::new(name).extension().and_then(|e| e.to_str())
+        && IGNORED_EXTENSIONS
+            .iter()
+            .any(|ignored| ext.eq_ignore_ascii_case(ignored))
+    {
+        return false;
+    }
+    true
+}
+
+/// Debounce delay: coalesce a save burst into one reload. Kept very short so
+/// editing any config source file hot-reloads effectively instantly.
+pub const CONFIG_RELOAD_DEBOUNCE_MS: u64 = 10;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
 
     #[test]
     fn save_events_reload() {
@@ -60,7 +122,51 @@ mod tests {
     }
 
     #[test]
-    fn debounce_delay_is_sane() {
-        assert!((50..=1000).contains(&CONFIG_RELOAD_DEBOUNCE_MS));
+    fn debounce_delay_is_near_instant() {
+        assert!((1..=100).contains(&CONFIG_RELOAD_DEBOUNCE_MS));
+    }
+
+    #[test]
+    fn source_files_trigger_but_noise_is_ignored() {
+        let root = Path::new("/home/user/.config/aquawm");
+        let exe = Some(OsStr::new("config"));
+        for name in [
+            "config",
+            "config.py",
+            "config.rs",
+            "config.cpp",
+            "config.lua",
+            "modules/helpers.rs",
+            "src/main.go",
+            "config.json",
+        ] {
+            assert!(
+                path_is_relevant(&root.join(name), root, exe),
+                "{name} should trigger reload"
+            );
+        }
+        for name in [
+            ".config.swp",
+            "config~",
+            "config.pyc",
+            "config.rs.bak",
+            "notes.txt",
+            "target/debug/config",
+            ".build/config-bin",
+            ".cache/config-tool",
+            "node_modules/pkg/index.js",
+            "__pycache__/config.cpython-314.pyc",
+        ] {
+            assert!(
+                !path_is_relevant(&root.join(name), root, exe),
+                "{name} should be ignored"
+            );
+        }
+        // The executable itself always wins over extension filters.
+        assert!(path_is_relevant(
+            &root.join("config.txt"),
+            root,
+            Some(OsStr::new("config.txt"))
+        ));
     }
 }

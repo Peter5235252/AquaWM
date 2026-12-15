@@ -6,7 +6,7 @@ use aquawm_proto::{
     ENV_CONFIG_SOCKET, ENV_PROTOCOL_VERSION, Event, Id, Incoming, Notification, PROTOCOL_VERSION,
     Response, RpcError, error_codes,
 };
-use notify::event::{AccessKind, AccessMode, ModifyKind};
+use notify::event::{AccessKind, AccessMode, CreateKind, ModifyKind};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -166,6 +166,7 @@ pub(crate) fn start_service(
         child: None,
         _watcher: None,
         basename: None,
+        watch_root: PathBuf::new(),
         reload_deadline: None,
         deferred_spawn: None,
         backoff_until: None,
@@ -287,6 +288,7 @@ struct Broker {
     child: Option<Child>,
     _watcher: Option<RecommendedWatcher>,
     basename: Option<OsString>,
+    watch_root: PathBuf,
     reload_deadline: Option<Instant>,
     deferred_spawn: Option<Instant>,
     backoff_until: Option<Instant>,
@@ -367,11 +369,15 @@ impl Broker {
             return;
         };
         let path = program.program.clone();
-        self.basename = path.file_name().map(|s| s.to_os_string());
-        let watch_dir = match path.parent() {
+        // Follow a symlinked config program so its real source directory is
+        // watched (e.g. ~/.config/aquawm/config -> repo/languages/.../config).
+        let watched_path = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        self.basename = watched_path.file_name().map(|s| s.to_os_string());
+        let watch_dir = match watched_path.parent() {
             Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
             _ => PathBuf::from("."),
         };
+        self.watch_root = watch_dir.clone();
         let tx = self.input_tx.clone();
         let watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
             if let Ok(event) = res {
@@ -379,7 +385,7 @@ impl Broker {
             }
         });
         match watcher {
-            Ok(mut watcher) => match watcher.watch(&watch_dir, RecursiveMode::NonRecursive) {
+            Ok(mut watcher) => match watcher.watch(&watch_dir, RecursiveMode::Recursive) {
                 Ok(()) => self._watcher = Some(watcher),
                 Err(e) => self.emit(ServiceEvent::WatchError {
                     message: format!(
@@ -455,7 +461,10 @@ impl Broker {
             .unwrap_or(false);
         match status {
             Ok(status) => {
-                if quick {
+                // A successful one-shot config program exits quickly by
+                // design; that must not throttle the next hot reload. Only
+                // failing crash loops get exponential backoff.
+                if !status.success() && quick {
                     self.quick_exits = (self.quick_exits + 1).min(6);
                     let delay_ms = (500u64 << (self.quick_exits - 1)).min(8000);
                     self.backoff_until = Some(Instant::now() + Duration::from_millis(delay_ms));
@@ -501,7 +510,25 @@ impl Broker {
             self.broadcast(&text);
         }
         self.emit(ServiceEvent::ReloadRequested { source });
-        if self.options.config_program.is_some() && self.child.is_none() && self.program_started {
+        if source == ReloadSource::FileChanged {
+            // Re-spawn on source/executable changes even for long-running
+            // programs so edits in any language take effect immediately.
+            if self.options.config_program.is_some() && self.program_started {
+                if self.child.is_some() {
+                    self.restart_program();
+                } else {
+                    // A fresh source edit is an explicit retry: clear any
+                    // compile/script failure backoff so the fix applies now.
+                    self.backoff_until = None;
+                    self.deferred_spawn = None;
+                    self.quick_exits = 0;
+                    self.spawn_program();
+                }
+            }
+        } else if self.options.config_program.is_some()
+            && self.child.is_none()
+            && self.program_started
+        {
             self.spawn_program();
         }
     }
@@ -536,23 +563,26 @@ impl Broker {
     }
 
     fn on_watch(&mut self, event: notify::Event) {
-        let Some(basename) = self.basename.as_ref() else {
-            return;
-        };
-        let matches_file = event
-            .paths
-            .iter()
-            .any(|p| p.file_name().map(|n| n == basename).unwrap_or(false));
-        if !matches_file {
-            return;
-        }
         let is_save = matches!(
             event.kind,
-            EventKind::Create(_)
+            EventKind::Create(CreateKind::File)
                 | EventKind::Modify(ModifyKind::Name(_))
                 | EventKind::Access(AccessKind::Close(AccessMode::Write))
         );
-        if is_save {
+        if !is_save {
+            return;
+        }
+        let relevant = event.paths.iter().any(|path| {
+            if path.is_dir() {
+                return false;
+            }
+            aquawm_core::configwatch::path_is_relevant(
+                path,
+                &self.watch_root,
+                self.basename.as_deref(),
+            )
+        });
+        if relevant {
             self.reload_deadline =
                 Some(Instant::now() + Duration::from_millis(self.options.debounce_ms.max(1)));
         }
@@ -969,7 +999,7 @@ mod tests {
         let script = dir.join("config-prog.sh");
         fs::write(
             &script,
-            format!("#!/bin/sh\necho x >> {}\nexit 0\n", marker.display()),
+            format!("#!/bin/sh\necho x >> {}\nexit 1\n", marker.display()),
         )
         .unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1052,6 +1082,190 @@ mod tests {
         assert!(handle.start_config_program(&[("DISPLAY".into(), ":99".into())]));
         thread::sleep(Duration::from_millis(150));
         assert_eq!(fs::read_to_string(&marker).unwrap().trim(), ":42");
+
+        handle.stop();
+        assert!(wait_until(|| !socket.exists(), Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn editing_sibling_source_reloads_instantly() {
+        let socket = temp_socket("source-watch");
+        let dir = socket.parent().unwrap().to_path_buf();
+        let marker = dir.join("spawned.txt");
+        let script = dir.join("config");
+        let source = dir.join("config.rs");
+        fs::write(
+            &script,
+            format!("#!/bin/sh\necho x >> {}\nexit 0\n", marker.display()),
+        )
+        .unwrap();
+        fs::write(&source, "fn main() {}\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (ev_tx, ev_rx) = std_mpsc::channel();
+        let opts = ServiceOptions::new(&socket)
+            .with_config_program(ConfigProgram::new(&script))
+            .with_debounce_ms(aquawm_core::configwatch::CONFIG_RELOAD_DEBOUNCE_MS);
+        let handle = opts
+            .start(move |event| {
+                let _ = ev_tx.send(event);
+            })
+            .unwrap();
+
+        assert!(wait_until(
+            || fs::read_to_string(&marker).is_ok(),
+            Duration::from_secs(3)
+        ));
+        // Successful one-shot exit must not arm crash backoff.
+        thread::sleep(Duration::from_millis(120));
+        fs::write(&source, "fn main() { /* edited */ }\n").unwrap();
+
+        let mut reload_seen = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !reload_seen {
+            if let Ok(ev) = ev_rx.recv_timeout(Duration::from_millis(100)) {
+                if matches!(
+                    ev,
+                    ServiceEvent::ReloadRequested {
+                        source: ReloadSource::FileChanged
+                    }
+                ) {
+                    reload_seen = true;
+                }
+            }
+        }
+        assert!(reload_seen, "expected source-file reload event");
+        assert!(
+            wait_until(
+                || fs::read_to_string(&marker)
+                    .map(|s| s.lines().count() >= 2)
+                    .unwrap_or(false),
+                Duration::from_millis(500)
+            ),
+            "successful one-shot program should respawn immediately"
+        );
+
+        // Noise files are ignored and do not trigger another reload.
+        thread::sleep(Duration::from_millis(150));
+        fs::write(dir.join("notes.txt"), "ignore me\n").unwrap();
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(fs::read_to_string(&marker).unwrap().lines().count(), 2);
+
+        handle.stop();
+        assert!(wait_until(|| !socket.exists(), Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn symlinked_program_watches_target_source() {
+        use std::os::unix::fs::symlink;
+
+        let socket = temp_socket("symlinkwatch");
+        let dir = socket.parent().unwrap().to_path_buf();
+        let target_dir = dir.join("real-config");
+        fs::create_dir_all(&target_dir).unwrap();
+        let marker = dir.join("spawned.txt");
+        let target = target_dir.join("config.py");
+        let source = target_dir.join("helper.py");
+        fs::write(
+            &target,
+            format!("#!/bin/sh\necho x >> {}\nexit 0\n", marker.display()),
+        )
+        .unwrap();
+        fs::write(&source, "# helper\n").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        let link = dir.join("config");
+        symlink(&target, &link).unwrap();
+
+        let (ev_tx, ev_rx) = std_mpsc::channel();
+        let opts = ServiceOptions::new(&socket)
+            .with_config_program(ConfigProgram::new(&link))
+            .with_debounce_ms(10);
+        let handle = opts
+            .start(move |event| {
+                let _ = ev_tx.send(event);
+            })
+            .unwrap();
+
+        assert!(wait_until(
+            || fs::read_to_string(&marker).is_ok(),
+            Duration::from_secs(3)
+        ));
+        thread::sleep(Duration::from_millis(120));
+        fs::write(&source, "# helper edited\n").unwrap();
+
+        let mut reload_seen = false;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && !reload_seen {
+            if let Ok(ServiceEvent::ReloadRequested {
+                source: ReloadSource::FileChanged,
+            }) = ev_rx.recv_timeout(Duration::from_millis(100))
+            {
+                reload_seen = true;
+            }
+        }
+        assert!(
+            reload_seen,
+            "editing target source through symlink should reload"
+        );
+        assert!(wait_until(
+            || fs::read_to_string(&marker)
+                .map(|s| s.lines().count() >= 2)
+                .unwrap_or(false),
+            Duration::from_millis(500)
+        ));
+
+        handle.stop();
+        assert!(wait_until(|| !socket.exists(), Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn editing_running_program_restarts_it() {
+        let socket = temp_socket("longrestart");
+        let dir = socket.parent().unwrap().to_path_buf();
+        let script = dir.join("config");
+        fs::write(&script, "#!/bin/sh\nwhile true; do sleep 1; done\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (ev_tx, ev_rx) = std_mpsc::channel();
+        let opts = ServiceOptions::new(&socket)
+            .with_config_program(ConfigProgram::new(&script))
+            .with_debounce_ms(10);
+        let handle = opts
+            .start(move |event| {
+                let _ = ev_tx.send(event);
+            })
+            .unwrap();
+
+        let mut spawned = 0;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && spawned == 0 {
+            if let Ok(ServiceEvent::ConfigProgramSpawned { .. }) =
+                ev_rx.recv_timeout(Duration::from_millis(100))
+            {
+                spawned += 1;
+            }
+        }
+        assert_eq!(spawned, 1);
+
+        // Saving the running config program source/executable restarts it,
+        // unlike a manual reload which keeps a live long-running process.
+        fs::write(
+            &script,
+            "#!/bin/sh\nwhile true; do sleep 1; done # edited\n",
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline && spawned < 2 {
+            if let Ok(ServiceEvent::ConfigProgramSpawned { .. }) =
+                ev_rx.recv_timeout(Duration::from_millis(100))
+            {
+                spawned += 1;
+            }
+        }
+        assert_eq!(
+            spawned, 2,
+            "file edit should restart a running config program"
+        );
 
         handle.stop();
         assert!(wait_until(|| !socket.exists(), Duration::from_secs(2)));

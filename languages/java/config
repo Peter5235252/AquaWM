@@ -1,0 +1,13 @@
+#!/bin/sh
+# Compiles Config.java when it changed, then execs it. The build directory is
+# hidden so AquaWM's source watcher ignores compiler output.
+set -eu
+dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+src="$dir/Config.java"
+class="$dir/.build/Config.class"
+mkdir -p "$dir/.build"
+if [ ! -f "$class" ] || [ "$src" -nt "$class" ]; then
+    rm -f "$dir/.build/Config.class"
+    javac -d "$dir/.build" "$src"
+fi
+exec java -cp "$dir/.build" Config "$@"

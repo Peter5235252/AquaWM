@@ -1,0 +1,13 @@
+#!/bin/sh
+# Builds config.zig when it changed, then execs it. The build directory is
+# hidden so AquaWM's source watcher ignores compiler output.
+set -eu
+dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+src="$dir/config.zig"
+bin="$dir/.build/config-bin"
+mkdir -p "$dir/.build"
+if [ ! -x "$bin" ] || [ "$src" -nt "$bin" ]; then
+    zig build-exe --cache-dir "$dir/.build/zig-cache" -femit-bin="$bin.tmp" "$src"
+    mv -f "$bin.tmp" "$bin"
+fi
+exec "$bin" "$@"
