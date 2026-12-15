@@ -75,7 +75,7 @@
 
             meta = with pkgs.lib; {
               description = "Tiling Wayland compositor in Rust on Smithay";
-              license = licenses.asl20;
+              license = licenses.mit;
               platforms = platforms.linux;
               mainProgram = "aquawm";
             };

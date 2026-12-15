@@ -150,6 +150,10 @@ NixOS: `nix develop`, `nix build`, or import `nixosModules.aquawm` and set
   app_id/class/title or config rules change, only adjusting geometry when the
   matching rule outcome changes.
 
+## License
+
+MIT — see [LICENSE](LICENSE).
+
 ## Testing
 
 ```sh
