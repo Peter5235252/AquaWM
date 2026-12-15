@@ -1,8 +1,10 @@
-# AquaWM (Rust + Smithay rewrite)
+# AquaWM
 
-A memory-safe Rust rewrite of [AquaWM](https://github.com/Peter5235252/AquaWM)
-on [Smithay](https://github.com/Smithay/smithay), with a language-agnostic
-configuration protocol and a built-in effects/decorations pipeline.
+AquaWM is a memory-safe tiling Wayland compositor written in **Rust** on
+[Smithay](https://github.com/Smithay/smithay). It is a complete port of the
+original **C++** AquaWM codebase built on **wlroots**, replacing wlroots with
+Smithay and embedded Lua configuration with a language-agnostic JSON-RPC
+configuration protocol, plus a built-in effects/decorations pipeline.
 
 ## Safety policy
 
@@ -16,7 +18,7 @@ configuration protocol and a built-in effects/decorations pipeline.
     Wayland `Display` and unregisters it through calloop's lifecycle;
   - Smithay's `EGLDisplay::new` / `GlesRenderer::new` on the DRM/udev path
     (single-threaded rendering invariant).
-- No C++ and no wlroots remain. Lua is not embedded in the compositor.
+- The compositor is now Rust/Smithay throughout: no C++ or wlroots remains, and Lua is not embedded.
 
 ## Workspace
 
