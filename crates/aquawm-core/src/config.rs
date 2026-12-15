@@ -42,6 +42,64 @@ pub struct KeyboardConfig {
     pub options: String,
 }
 
+/// Pointer acceleration profile forwarded to libinput.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PointerAcceleration {
+    #[default]
+    Adaptive,
+    Flat,
+}
+
+/// Touchpad scroll method forwarded to libinput.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ScrollMethod {
+    NoScroll,
+    #[default]
+    TwoFinger,
+    Edge,
+    OnButtonDown,
+}
+
+/// Input polishing options: libinput device settings and keyboard repeat.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct InputConfig {
+    /// Keyboard repeat delay in milliseconds (100..=2000).
+    pub keyboard_repeat_delay: i32,
+    /// Keyboard repeat rate in Hz (1..=100).
+    pub keyboard_repeat_rate: i32,
+    pub tap_to_click: bool,
+    pub tap_drag: bool,
+    pub natural_scroll: bool,
+    pub disable_while_typing: bool,
+    pub left_handed: bool,
+    pub middle_emulation: bool,
+    pub pointer_acceleration: PointerAcceleration,
+    /// Pointer acceleration speed adjustment (-1.0..=1.0).
+    pub pointer_speed: f32,
+    pub scroll_method: ScrollMethod,
+}
+
+impl Default for InputConfig {
+    fn default() -> Self {
+        Self {
+            keyboard_repeat_delay: 600,
+            keyboard_repeat_rate: 25,
+            tap_to_click: true,
+            tap_drag: true,
+            natural_scroll: false,
+            disable_while_typing: true,
+            left_handed: false,
+            middle_emulation: true,
+            pointer_acceleration: PointerAcceleration::Adaptive,
+            pointer_speed: 0.0,
+            scroll_method: ScrollMethod::TwoFinger,
+        }
+    }
+}
+
 /// What a keybinding does.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -155,6 +213,7 @@ pub struct Config {
     /// Adaptive sync: 0 off, 1 always, 2 fullscreen-only.
     pub vrr: i32,
     pub keyboard: KeyboardConfig,
+    pub input: InputConfig,
     /// Fixed modes by connector name (replaces the list wholesale).
     pub outputs: Vec<OutputMode>,
     /// Keybindings; omitted = built-in defaults, `[]` = no bindings.
@@ -211,6 +270,7 @@ impl Default for Config {
             terminal: "kitty".to_string(),
             vrr: 0,
             keyboard: KeyboardConfig::default(),
+            input: InputConfig::default(),
             outputs: Vec::new(),
             bindings: default_bindings(),
             rules: Vec::new(),
@@ -310,6 +370,9 @@ impl Config {
         self.workspaces = self.workspaces.clamp(1, 9);
         self.split_ratio = clamp_finite(self.split_ratio, 0.1, 0.9, 0.5);
         self.vrr = self.vrr.clamp(0, 2);
+        self.input.keyboard_repeat_delay = self.input.keyboard_repeat_delay.clamp(100, 2000);
+        self.input.keyboard_repeat_rate = self.input.keyboard_repeat_rate.clamp(1, 100);
+        self.input.pointer_speed = clamp_finite(self.input.pointer_speed, -1.0, 1.0, 0.0);
         if self.terminal.is_empty() {
             self.terminal = "kitty".to_string();
         }
@@ -593,6 +656,11 @@ mod tests {
             "bindings": [],
             "decorations": {"corner_radius": 500, "border_width": 99},
             "animations": {"duration_ms": 99999},
+            "input": {
+                "keyboard_repeat_delay": 5,
+                "keyboard_repeat_rate": 999,
+                "pointer_speed": 9.0
+            },
             "effects": {
                 "blur": {"radius": 999, "passes": 99},
                 "window_opacity": 3.0,
@@ -616,6 +684,9 @@ mod tests {
         assert_eq!(cfg.decorations.corner_radius, 64);
         assert_eq!(cfg.decorations.border_width, 16);
         assert_eq!(cfg.animations.duration_ms, 2000);
+        assert_eq!(cfg.input.keyboard_repeat_delay, 100);
+        assert_eq!(cfg.input.keyboard_repeat_rate, 100);
+        assert_eq!(cfg.input.pointer_speed, 1.0);
         assert_eq!(cfg.effects.blur.radius, 64);
         assert_eq!(cfg.effects.blur.passes, 4);
         assert_eq!(cfg.effects.window_opacity, 1.0);
@@ -775,5 +846,39 @@ mod tests {
             ..Rule::default()
         };
         assert!(serde_json::to_string(&rule).unwrap().contains("match"));
+    }
+    #[test]
+    fn input_defaults_and_parsing() {
+        let c = default_config();
+        assert_eq!(c.input.keyboard_repeat_delay, 600);
+        assert_eq!(c.input.keyboard_repeat_rate, 25);
+        assert!(c.input.tap_to_click);
+        assert!(c.input.disable_while_typing);
+        assert!(c.input.middle_emulation);
+        assert_eq!(c.input.pointer_acceleration, PointerAcceleration::Adaptive);
+        assert_eq!(c.input.scroll_method, ScrollMethod::TwoFinger);
+
+        let cfg: Config = serde_json::from_str(
+            r#"{
+                "input": {
+                    "keyboard_repeat_delay": 350,
+                    "keyboard_repeat_rate": 40,
+                    "tap_to_click": false,
+                    "natural_scroll": true,
+                    "pointer_acceleration": "flat",
+                    "pointer_speed": -0.25,
+                    "scroll_method": "edge"
+                }
+            }"#,
+        )
+        .unwrap();
+        let cfg = cfg.validate().unwrap();
+        assert_eq!(cfg.input.keyboard_repeat_delay, 350);
+        assert_eq!(cfg.input.keyboard_repeat_rate, 40);
+        assert!(!cfg.input.tap_to_click);
+        assert!(cfg.input.natural_scroll);
+        assert_eq!(cfg.input.pointer_acceleration, PointerAcceleration::Flat);
+        assert_eq!(cfg.input.pointer_speed, -0.25);
+        assert_eq!(cfg.input.scroll_method, ScrollMethod::Edge);
     }
 }

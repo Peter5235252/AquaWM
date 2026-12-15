@@ -1,7 +1,7 @@
 //! `ext-image-copy-capture-v1` + `ext-output-image-capture-source-v1`
 //! implementation (wl_shm ARGB8888 output capture).
 
-use crate::screencopy::{finish_capture_timeout, output_size};
+use crate::screencopy::{finish_capture_timeout, output_size_for};
 use crate::state::AquaWM;
 use smithay::reexports::wayland_protocols::ext::image_capture_source::v1::server::{
     ext_image_capture_source_v1::{self, ExtImageCaptureSourceV1},
@@ -28,12 +28,16 @@ pub struct ImageCopyCaptureState {
     capture_manager: GlobalId,
 }
 
-pub struct SourceData;
+pub struct SourceData {
+    output_id: u64,
+}
 pub struct CursorSessionData {
     delivered: AtomicBool,
+    output_id: u64,
 }
 
 pub struct SessionData {
+    output_id: u64,
     paint_cursors: bool,
     width: u32,
     height: u32,
@@ -41,6 +45,7 @@ pub struct SessionData {
 }
 
 pub struct FrameData {
+    output_id: u64,
     buffer: Mutex<Option<WlBuffer>>,
     captured: AtomicBool,
     has_frame: Arc<AtomicBool>,
@@ -50,6 +55,7 @@ pub struct FrameData {
 pub struct PendingExtCapture {
     pub frame: ExtImageCopyCaptureFrameV1,
     pub buffer: WlBuffer,
+    pub output_id: u64,
     pub paint_cursors: bool,
 }
 
@@ -65,8 +71,12 @@ impl ImageCopyCaptureState {
     }
 }
 
-fn send_session_constraints(state: &AquaWM, session: &ExtImageCopyCaptureSessionV1) -> (u32, u32) {
-    let size = output_size(state);
+fn send_session_constraints(
+    state: &AquaWM,
+    session: &ExtImageCopyCaptureSessionV1,
+    output_id: u64,
+) -> (u32, u32) {
+    let size = output_size_for(state, output_id);
     let w = size.w.max(1) as u32;
     let h = size.h.max(1) as u32;
     session.buffer_size(w, h);
@@ -112,7 +122,7 @@ impl GlobalDispatch<ExtOutputImageCaptureSourceManagerV1, (), AquaWM> for ImageC
 
 impl Dispatch<ExtOutputImageCaptureSourceManagerV1, (), AquaWM> for ImageCopyCaptureState {
     fn request(
-        _state: &mut AquaWM,
+        state: &mut AquaWM,
         _client: &Client,
         _manager: &ExtOutputImageCaptureSourceManagerV1,
         request: ext_output_image_capture_source_manager_v1::Request,
@@ -123,9 +133,12 @@ impl Dispatch<ExtOutputImageCaptureSourceManagerV1, (), AquaWM> for ImageCopyCap
         match request {
             ext_output_image_capture_source_manager_v1::Request::CreateSource {
                 source,
-                output: _output,
+                output,
             } => {
-                data_init.init(source, SourceData);
+                let output_id = state
+                    .output_id_for_wl(&output)
+                    .unwrap_or_else(|| state.active_output_id());
+                data_init.init(source, SourceData { output_id });
             }
             ext_output_image_capture_source_manager_v1::Request::Destroy => {}
             _ => {}
@@ -173,9 +186,13 @@ impl Dispatch<ExtImageCopyCaptureManagerV1, (), AquaWM> for ImageCopyCaptureStat
         match request {
             ext_image_copy_capture_manager_v1::Request::CreateSession {
                 session,
-                source: _source,
+                source,
                 options,
             } => {
+                let output_id = source
+                    .data::<SourceData>()
+                    .map(|data| data.output_id)
+                    .unwrap_or_else(|| state.active_output_id());
                 let raw_options = match options {
                     WEnum::Value(value) => value.bits(),
                     WEnum::Unknown(raw) => raw,
@@ -191,23 +208,29 @@ impl Dispatch<ExtImageCopyCaptureManagerV1, (), AquaWM> for ImageCopyCaptureStat
                 let session = data_init.init(
                     session,
                     SessionData {
+                        output_id,
                         paint_cursors,
                         width: 0,
                         height: 0,
                         active_frame: Arc::new(AtomicBool::new(false)),
                     },
                 );
-                let _ = send_session_constraints(state, &session);
+                let _ = send_session_constraints(state, &session, output_id);
             }
             ext_image_copy_capture_manager_v1::Request::CreatePointerCursorSession {
                 session,
-                source: _source,
+                source,
                 pointer: _pointer,
             } => {
+                let output_id = source
+                    .data::<SourceData>()
+                    .map(|data| data.output_id)
+                    .unwrap_or_else(|| state.active_output_id());
                 data_init.init(
                     session,
                     CursorSessionData {
                         delivered: AtomicBool::new(false),
+                        output_id,
                     },
                 );
             }
@@ -241,13 +264,14 @@ impl Dispatch<ExtImageCopyCaptureCursorSessionV1, CursorSessionData, AquaWM>
                 let session = data_init.init(
                     session,
                     SessionData {
+                        output_id: data.output_id,
                         paint_cursors: true,
                         width: 0,
                         height: 0,
                         active_frame: Arc::new(AtomicBool::new(false)),
                     },
                 );
-                send_session_constraints(state, &session);
+                send_session_constraints(state, &session, data.output_id);
                 cursor_session.enter();
                 let pos = state.pointer_location;
                 cursor_session.position(pos.x.round() as i32, pos.y.round() as i32);
@@ -282,6 +306,7 @@ impl Dispatch<ExtImageCopyCaptureSessionV1, SessionData, AquaWM> for ImageCopyCa
                 data_init.init(
                     frame,
                     FrameData {
+                        output_id: data.output_id,
                         buffer: Mutex::new(None),
                         captured: AtomicBool::new(false),
                         has_frame: data.active_frame.clone(),
@@ -355,6 +380,7 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, FrameData, AquaWM> for ImageCopyCaptur
                 state.pending_ext_captures.push(PendingExtCapture {
                     frame: frame.clone(),
                     buffer,
+                    output_id: data.output_id,
                     paint_cursors: data.paint_cursors,
                 });
             }

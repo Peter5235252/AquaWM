@@ -329,11 +329,20 @@ pub struct OutputState {
     /// Refresh rate in milli-Hz.
     pub refresh_mhz: i32,
     pub vrr: bool,
+    /// Zero-based active workspace on this output.
+    #[serde(default)]
+    pub active_workspace: u8,
+    /// True for the output that currently owns keyboard/pointer focus.
+    #[serde(default)]
+    pub focused: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowState {
     pub id: u64,
+    /// Name of the output this window belongs to (empty in older snapshots).
+    #[serde(default)]
+    pub output: String,
     pub app_id: String,
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -635,6 +644,7 @@ mod tests {
         let ev = Event::WindowOpened {
             window: WindowState {
                 id: 1,
+                output: "DP-1".into(),
                 app_id: "kitty".into(),
                 title: "term".into(),
                 class: None,

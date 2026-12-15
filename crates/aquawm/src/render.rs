@@ -700,6 +700,56 @@ fn blur_texture(
     Ok(current)
 }
 
+fn blur_region(
+    window_rect: Rectangle<i32, Physical>,
+    output_size: Size<i32, Physical>,
+    blur_radius: i32,
+    scale_val: f64,
+) -> Option<Rectangle<i32, Physical>> {
+    let margin = ((blur_radius.max(0) as f64 * scale_val).ceil() as i32) + 2;
+    let x0 = (window_rect.loc.x - margin).max(0);
+    let y0 = (window_rect.loc.y - margin).max(0);
+    let x1 = (window_rect.loc.x + window_rect.size.w + margin).min(output_size.w);
+    let y1 = (window_rect.loc.y + window_rect.size.h + margin).min(output_size.h);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some(Rectangle::<i32, Physical>::new(
+        (x0, y0).into(),
+        ((x1 - x0).max(1), (y1 - y0).max(1)).into(),
+    ))
+}
+
+fn blur_mask_uniforms(
+    src_rect: Rectangle<i32, Physical>,
+    window_rect: Rectangle<i32, Physical>,
+    corner_radius: i32,
+    scale_val: f64,
+) -> Vec<Uniform<'static>> {
+    [
+        Uniform::new(
+            "tex_size",
+            UniformValue::_2f(src_rect.size.w as f32, src_rect.size.h as f32),
+        ),
+        Uniform::new(
+            "rect",
+            UniformValue::_4f(
+                (window_rect.loc.x - src_rect.loc.x) as f32,
+                (window_rect.loc.y - src_rect.loc.y) as f32,
+                window_rect.size.w as f32,
+                window_rect.size.h as f32,
+            ),
+        ),
+        Uniform::new(
+            "radius",
+            UniformValue::_1f(corner_radius.max(0) as f32 * scale_val as f32),
+        ),
+    ]
+    .into_iter()
+    .map(|u| u.into_owned())
+    .collect()
+}
+
 /// Render the scene below one window, run Dual Kawase blur on it, and return
 /// a rounded-window-masked backdrop element. Only the expanded window region
 /// is rendered/blurred, leaving the rest of the desktop crisp and fast.
@@ -719,18 +769,8 @@ fn render_window_blur(
     up: &GlesTexProgram,
     mask: &GlesTexProgram,
 ) -> Result<MaskedBlurElement, GlesError> {
-    let margin = ((blur_radius.max(0) as f64 * scale_val).ceil() as i32) + 2;
-    let x0 = (window_rect.loc.x - margin).max(0);
-    let y0 = (window_rect.loc.y - margin).max(0);
-    let x1 = (window_rect.loc.x + window_rect.size.w + margin).min(output_size.w);
-    let y1 = (window_rect.loc.y + window_rect.size.h + margin).min(output_size.h);
-    if x1 <= x0 || y1 <= y0 {
-        return Err(GlesError::UnexpectedSize);
-    }
-    let src_rect = Rectangle::<i32, Physical>::new(
-        (x0, y0).into(),
-        ((x1 - x0).max(1), (y1 - y0).max(1)).into(),
-    );
+    let src_rect = blur_region(window_rect, output_size, blur_radius, scale_val)
+        .ok_or(GlesError::UnexpectedSize)?;
     let parts: Vec<&[OutputElement]> = vec![background, lower_windows];
     let texture = render_parts_to_texture(
         renderer,
@@ -750,25 +790,7 @@ fn render_window_blur(
         down,
         up,
     )?;
-    let uniforms = vec![
-        Uniform::new(
-            "tex_size",
-            UniformValue::_2f(src_rect.size.w as f32, src_rect.size.h as f32),
-        ),
-        Uniform::new(
-            "rect",
-            UniformValue::_4f(
-                (window_rect.loc.x - src_rect.loc.x) as f32,
-                (window_rect.loc.y - src_rect.loc.y) as f32,
-                window_rect.size.w as f32,
-                window_rect.size.h as f32,
-            ),
-        ),
-        Uniform::new(
-            "radius",
-            UniformValue::_1f(corner_radius.max(0) as f32 * scale_val as f32),
-        ),
-    ];
+    let uniforms = blur_mask_uniforms(src_rect, window_rect, corner_radius, scale_val);
     Ok(MaskedBlurElement::new(
         blurred,
         mask.clone(),
@@ -778,10 +800,11 @@ fn render_window_blur(
 }
 
 fn layer_entries(
-    state: &AquaWM,
+    _state: &AquaWM,
+    output: &smithay::output::Output,
     layer: WlrLayer,
 ) -> Vec<(DesktopLayerSurface, Rectangle<i32, Logical>)> {
-    let map = layer_map_for_output(&state.output);
+    let map = layer_map_for_output(output);
     map.layers_on(layer)
         .filter_map(|surface| {
             map.layer_geometry(surface)
@@ -793,11 +816,12 @@ fn layer_entries(
 fn render_layer_group(
     renderer: &mut GlesRenderer,
     state: &AquaWM,
+    output: &smithay::output::Output,
     layer: WlrLayer,
     scale: impl Into<Scale<f64>> + Copy,
     elements: &mut Vec<OutputElement>,
 ) {
-    for (layer_surface, geo) in layer_entries(state, layer) {
+    for (layer_surface, geo) in layer_entries(state, output, layer) {
         let loc = geo.loc.to_physical_precise_round(scale);
         for (popup, popup_offset) in PopupManager::popups_for_surface(layer_surface.wl_surface()) {
             let offset = (popup_offset - popup.geometry().loc).to_physical_precise_round(scale);
@@ -1006,13 +1030,26 @@ fn process_ext_captures(
 pub fn build_output_elements(
     renderer: &mut GlesRenderer,
     state: &mut AquaWM,
+    output_idx: usize,
     output_size: Size<i32, Logical>,
 ) -> Vec<OutputElement> {
+    let Some(output_entry) = state.outputs.get(output_idx) else {
+        return Vec::new();
+    };
+    let output = output_entry.output.clone();
+    let output_id = output_entry.id;
     let mut elements: Vec<OutputElement> = Vec::new();
-    let scale_val = state.output.current_scale().fractional_scale();
+    let scene_revision = state.scene_revision;
+    let scale_val = output.current_scale().fractional_scale();
     let scale = Scale::from(scale_val);
-    let physical_size: Size<i32, Physical> = state
-        .output
+    let output_origin = state
+        .space
+        .output_geometry(&output)
+        .map(|geo| geo.loc)
+        .unwrap_or_else(|| (0, 0).into());
+    let origin_x = output_origin.x;
+    let origin_y = output_origin.y;
+    let physical_size: Size<i32, Physical> = output
         .current_mode()
         .map(|mode| (mode.size.w.max(1), mode.size.h.max(1)).into())
         .unwrap_or_else(|| {
@@ -1063,11 +1100,19 @@ pub fn build_output_elements(
     render_layer_group(
         renderer,
         state,
+        &output,
         WlrLayer::Background,
         scale,
         &mut background,
     );
-    render_layer_group(renderer, state, WlrLayer::Bottom, scale, &mut background);
+    render_layer_group(
+        renderer,
+        state,
+        &output,
+        WlrLayer::Bottom,
+        scale,
+        &mut background,
+    );
 
     // Backdrop blur: Dual Kawase blur is rendered per-window from the scene
     // underneath (background + lower windows) and masked to the window's
@@ -1101,7 +1146,7 @@ pub fn build_output_elements(
                 let margin = shadow.size;
                 let shadow_alpha = shadow.opacity.clamp(0.0, 1.0);
                 for view in &state.views {
-                    if !state.is_view_on_active(view)
+                    if !state.is_view_on_output(output_id, view)
                         || !view.window.alive()
                         || view.fullscreen
                         || view.unmanaged
@@ -1113,8 +1158,8 @@ pub fn build_output_elements(
                     if !view.floating && !shadow.all_windows {
                         continue;
                     }
-                    let x = view.render_x.round() as i32;
-                    let y = view.render_y.round() as i32;
+                    let x = view.render_x.round() as i32 - origin_x;
+                    let y = view.render_y.round() as i32 - origin_y;
                     let area = Rectangle::<i32, Logical>::new(
                         (x - margin, y - margin).into(),
                         (view.w + margin * 2, view.h + margin * 2).into(),
@@ -1160,7 +1205,7 @@ pub fn build_output_elements(
                     shadow.color.a as f32 / 255.0 * alpha,
                 );
                 for view in &state.views {
-                    if !state.is_view_on_active(view)
+                    if !state.is_view_on_output(output_id, view)
                         || !view.window.alive()
                         || view.fullscreen
                         || view.unmanaged
@@ -1172,8 +1217,8 @@ pub fn build_output_elements(
                     if !view.floating && !shadow.all_windows {
                         continue;
                     }
-                    let x = view.render_x.round() as i32;
-                    let y = view.render_y.round() as i32;
+                    let x = view.render_x.round() as i32 - origin_x;
+                    let y = view.render_y.round() as i32 - origin_y;
                     let rect = phys_rect(
                         x - spread,
                         y + spread / 2,
@@ -1199,9 +1244,12 @@ pub fn build_output_elements(
     let has_fullscreen = state
         .views
         .iter()
-        .any(|v| state.is_view_on_active(v) && v.window.alive() && v.fullscreen);
+        .any(|v| state.is_view_on_output(output_id, v) && v.window.alive() && v.fullscreen);
     let any_fade = state.views.iter().any(|v| {
-        state.is_view_on_active(v) && v.window.alive() && !v.fullscreen && v.opacity < 0.999
+        state.is_view_on_output(output_id, v)
+            && v.window.alive()
+            && !v.fullscreen
+            && v.opacity < 0.999
     });
     let use_rounded =
         (radius > 0 || any_fade || capture_frames || blur_programs.is_some()) && !has_fullscreen;
@@ -1227,7 +1275,7 @@ pub fn build_output_elements(
             let bw = deco.border_width;
             let r_outer = radius as f32 + bw as f32;
             for view in &state.views {
-                if !state.is_view_on_active(view)
+                if !state.is_view_on_output(output_id, view)
                     || !view.window.alive()
                     || view.fullscreen
                     || view.unmanaged
@@ -1236,8 +1284,8 @@ pub fn build_output_elements(
                 {
                     continue;
                 }
-                let x = view.render_x.round() as i32;
-                let y = view.render_y.round() as i32;
+                let x = view.render_x.round() as i32 - origin_x;
+                let y = view.render_y.round() as i32 - origin_y;
                 let color = view.border_color;
                 let area = Rectangle::<i32, Logical>::new(
                     (x - bw, y - bw).into(),
@@ -1281,7 +1329,7 @@ pub fn build_output_elements(
             .elements()
             .filter_map(|window| state.views.iter().find(|v| &v.window == window))
             .filter(|v| {
-                state.is_view_on_active(v)
+                state.is_view_on_output(output_id, v)
                     && v.window.alive()
                     && !v.fullscreen
                     && v.w > 0
@@ -1295,8 +1343,8 @@ pub fn build_output_elements(
                 };
                 (
                     v.id,
-                    v.render_x.round() as i32,
-                    v.render_y.round() as i32,
+                    v.render_x.round() as i32 - origin_x,
+                    v.render_y.round() as i32 - origin_y,
                     v.w,
                     v.h,
                     (v.opacity * dim * v.rule_opacity.unwrap_or(1.0)).clamp(0.0, 1.0),
@@ -1323,25 +1371,40 @@ pub fn build_output_elements(
                 (w as f64 * scale_val).round().max(1.0) as i32,
                 (h as f64 * scale_val).round().max(1.0) as i32,
             ));
-            let reusable = state.views[idx].last_frame.take().and_then(|frame| {
-                (frame.w == w
-                    && frame.h == h
-                    && frame.texture.size().w == phys.w
-                    && frame.texture.size().h == phys.h)
-                    .then_some(frame.texture)
-            });
-            let tex = match render_elements_to_texture_reusing(
-                renderer,
-                phys,
-                &win_elems,
-                [0.0, 0.0, 0.0, 0.0],
-                reusable,
-                scale,
-            ) {
-                Ok(tex) => tex,
-                Err(e) => {
-                    tracing::warn!("window offscreen render failed: {e}");
-                    continue;
+            let cached_frame = state.views[idx]
+                .last_frame
+                .as_ref()
+                .filter(|frame| {
+                    frame.revision == scene_revision
+                        && frame.w == w
+                        && frame.h == h
+                        && frame.texture.size().w == phys.w
+                        && frame.texture.size().h == phys.h
+                })
+                .map(|frame| frame.texture.clone());
+            let tex = if let Some(tex) = cached_frame {
+                tex
+            } else {
+                let reusable = state.views[idx].last_frame.take().and_then(|frame| {
+                    (frame.w == w
+                        && frame.h == h
+                        && frame.texture.size().w == phys.w
+                        && frame.texture.size().h == phys.h)
+                        .then_some(frame.texture)
+                });
+                match render_elements_to_texture_reusing(
+                    renderer,
+                    phys,
+                    &win_elems,
+                    [0.0, 0.0, 0.0, 0.0],
+                    reusable,
+                    scale,
+                ) {
+                    Ok(tex) => tex,
+                    Err(e) => {
+                        tracing::warn!("window offscreen render failed: {e}");
+                        continue;
+                    }
                 }
             };
             state.views[idx].last_frame = Some(crate::state::LastFrame {
@@ -1350,6 +1413,7 @@ pub fn build_output_elements(
                 y,
                 w,
                 h,
+                revision: scene_revision,
             });
             if let Some((down, up, mask)) = &blur_programs {
                 let win_rect = Rectangle::<i32, Physical>::new(
@@ -1360,23 +1424,60 @@ pub fn build_output_elements(
                         .into(),
                     (phys.w, phys.h).into(),
                 );
-                match render_window_blur(
-                    renderer,
-                    &background,
-                    &lower_windows,
-                    win_rect,
-                    physical_size,
-                    scale,
-                    scale_val,
-                    radius,
-                    blur_cfg.radius,
-                    blur_cfg.passes,
-                    down,
-                    up,
-                    mask,
-                ) {
-                    Ok(blur) => elements.push(OutputElement::Blur(blur)),
-                    Err(e) => tracing::warn!("Dual Kawase blur pass failed: {e}"),
+                let scale_milli = (scale_val * 1000.0).round() as u32;
+                let expected_src = blur_region(win_rect, physical_size, blur_cfg.radius, scale_val);
+                let cached_blur = state.views[idx]
+                    .blur_cache
+                    .as_ref()
+                    .filter(|cache| {
+                        cache.revision == scene_revision
+                            && Some(cache.src_rect) == expected_src
+                            && cache.window_rect == win_rect
+                            && cache.radius == radius
+                            && cache.blur_radius == blur_cfg.radius
+                            && cache.passes == blur_cfg.passes
+                            && cache.scale_milli == scale_milli
+                    })
+                    .map(|cache| (cache.texture.clone(), cache.src_rect));
+                if let Some((texture, src_rect)) = cached_blur {
+                    let uniforms = blur_mask_uniforms(src_rect, win_rect, radius, scale_val);
+                    elements.push(OutputElement::Blur(MaskedBlurElement::new(
+                        texture,
+                        mask.clone(),
+                        src_rect,
+                        uniforms,
+                    )));
+                } else {
+                    match render_window_blur(
+                        renderer,
+                        &background,
+                        &lower_windows,
+                        win_rect,
+                        physical_size,
+                        scale,
+                        scale_val,
+                        radius,
+                        blur_cfg.radius,
+                        blur_cfg.passes,
+                        down,
+                        up,
+                        mask,
+                    ) {
+                        Ok(blur) => {
+                            state.views[idx].blur_cache = Some(crate::state::BlurCache {
+                                texture: blur.texture.clone(),
+                                src_rect: blur.dst,
+                                window_rect: win_rect,
+                                radius,
+                                blur_radius: blur_cfg.radius,
+                                passes: blur_cfg.passes,
+                                scale_milli,
+                                revision: scene_revision,
+                            });
+                            elements.push(OutputElement::Blur(blur));
+                        }
+                        Err(e) => tracing::warn!("Dual Kawase blur pass failed: {e}"),
+                    }
                 }
             }
             let buffer = TextureBuffer::from_texture(renderer, tex, 1, Transform::Normal, None);
@@ -1422,7 +1523,7 @@ pub fn build_output_elements(
         }
         if radius == 0 && deco.border_width > 0 {
             for view in &state.views {
-                if !state.is_view_on_active(view)
+                if !state.is_view_on_output(output_id, view)
                     || !view.window.alive()
                     || view.fullscreen
                     || view.unmanaged
@@ -1443,8 +1544,8 @@ pub fn build_output_elements(
                     color.a as f32 / 255.0 * fade,
                 );
                 let bw = deco.border_width;
-                let x = view.render_x.round() as i32;
-                let y = view.render_y.round() as i32;
+                let x = view.render_x.round() as i32 - origin_x;
+                let y = view.render_y.round() as i32 - origin_y;
                 let (w, h) = (view.w, view.h);
                 for strip in [
                     phys_rect(x, y, w, bw),
@@ -1464,14 +1565,14 @@ pub fn build_output_elements(
         }
     } else {
         // Normal (unrounded) window rendering, with optional square borders.
-        let region = Rectangle::new((0, 0).into(), output_size);
+        let region = Rectangle::new((origin_x, origin_y).into(), output_size);
         let windows: Vec<WaylandSurfaceRenderElement<GlesRenderer>> = state
             .space
             .render_elements_for_region(renderer, &region, scale, opacity);
         elements.extend(windows.into_iter().map(OutputElement::Surface));
         if deco.border_width > 0 {
             for view in &state.views {
-                if !state.is_view_on_active(view)
+                if !state.is_view_on_output(output_id, view)
                     || !view.window.alive()
                     || view.fullscreen
                     || view.unmanaged
@@ -1492,8 +1593,8 @@ pub fn build_output_elements(
                     color.a as f32 / 255.0 * fade,
                 );
                 let bw = deco.border_width;
-                let x = view.render_x.round() as i32;
-                let y = view.render_y.round() as i32;
+                let x = view.render_x.round() as i32 - origin_x;
+                let y = view.render_y.round() as i32 - origin_y;
                 let (w, h) = (view.w, view.h);
                 let strips = [
                     phys_rect(x, y, w, bw),
@@ -1521,6 +1622,9 @@ pub fn build_output_elements(
             None
         };
         for ghost in &state.closing {
+            if ghost.output != output_id {
+                continue;
+            }
             let buffer = TextureBuffer::from_texture(
                 renderer,
                 ghost.texture.clone(),
@@ -1564,7 +1668,14 @@ pub fn build_output_elements(
         }
     }
 
-    render_layer_group(renderer, state, WlrLayer::Top, scale, &mut elements);
+    render_layer_group(
+        renderer,
+        state,
+        &output,
+        WlrLayer::Top,
+        scale,
+        &mut elements,
+    );
 
     // Input-method popup surfaces (IME candidate windows).
     for popup in &state.ime_popups {
@@ -1606,7 +1717,14 @@ pub fn build_output_elements(
         }
     }
 
-    render_layer_group(renderer, state, WlrLayer::Overlay, scale, &mut elements);
+    render_layer_group(
+        renderer,
+        state,
+        &output,
+        WlrLayer::Overlay,
+        scale,
+        &mut elements,
+    );
 
     // Session lock surfaces cover everything, including overlay layers and
     // the cursor, while the session is locked.
@@ -1622,8 +1740,8 @@ pub fn build_output_elements(
             Color32F::new(0.0, 0.0, 0.0, 1.0),
             Kind::Unspecified,
         )));
-        for (lock_surface, _) in &state.lock_surfaces {
-            if !lock_surface.alive() {
+        for (lock_surface, lock_output) in &state.lock_surfaces {
+            if !lock_surface.alive() || state.output_id_for_wl(lock_output) != Some(output_id) {
                 continue;
             }
             let els: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
@@ -1651,8 +1769,11 @@ pub fn build_output_elements(
     let mut overlay_captures = Vec::new();
     if !state.pending_screencopies.is_empty() {
         let captures = std::mem::take(&mut state.pending_screencopies);
+        let (mut matching, rest): (Vec<_>, Vec<_>) =
+            captures.into_iter().partition(|c| c.output_id == output_id);
+        state.pending_screencopies = rest;
         let (without_cursor, with_cursor): (Vec<_>, Vec<_>) =
-            captures.into_iter().partition(|c| !c.overlay_cursor);
+            matching.drain(..).partition(|c| !c.overlay_cursor);
         if !without_cursor.is_empty() {
             process_screencopies(
                 renderer,
@@ -1668,8 +1789,11 @@ pub fn build_output_elements(
     let mut ext_overlay_captures = Vec::new();
     if !state.pending_ext_captures.is_empty() {
         let captures = std::mem::take(&mut state.pending_ext_captures);
+        let (mut matching, rest): (Vec<_>, Vec<_>) =
+            captures.into_iter().partition(|c| c.output_id == output_id);
+        state.pending_ext_captures = rest;
         let (without_cursor, with_cursor): (Vec<_>, Vec<_>) =
-            captures.into_iter().partition(|c| !c.paint_cursors);
+            matching.drain(..).partition(|c| !c.paint_cursors);
         if !without_cursor.is_empty() {
             process_ext_captures(
                 renderer,
@@ -1684,12 +1808,16 @@ pub fn build_output_elements(
     }
 
     // Software cursor at the pointer location.
+    let cursor_in_output = state.pointer_location.x >= origin_x as f64
+        && state.pointer_location.x < (origin_x + output_size.w) as f64
+        && state.pointer_location.y >= origin_y as f64
+        && state.pointer_location.y < (origin_y + output_size.h) as f64;
     let cursor_loc = Point::<f64, Physical>::from((
-        state.pointer_location.x * scale_val,
-        state.pointer_location.y * scale_val,
+        (state.pointer_location.x - origin_x as f64) * scale_val,
+        (state.pointer_location.y - origin_y as f64) * scale_val,
     ));
     // Drag-and-drop icon follows the cursor above normal surfaces.
-    if let Some(icon) = &state.dnd_icon {
+    if cursor_in_output && let Some(icon) = &state.dnd_icon {
         let els: Vec<WaylandSurfaceRenderElement<GlesRenderer>> = render_elements_from_surface_tree(
             renderer,
             icon,
@@ -1701,7 +1829,7 @@ pub fn build_output_elements(
         elements.extend(els.into_iter().map(OutputElement::Surface));
     }
     match &state.cursor_status {
-        _ if state.locked => {}
+        _ if state.locked || !cursor_in_output => {}
         CursorStatus::Hidden => {}
         CursorStatus::Image(CursorImageStatus::Hidden) => {}
         CursorStatus::Image(CursorImageStatus::Surface(surface)) => {

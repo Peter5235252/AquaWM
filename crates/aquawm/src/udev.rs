@@ -19,6 +19,7 @@ use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::session::libseat::LibSeatSession;
 use smithay::backend::session::{Event as SessionEvent, Session};
 use smithay::backend::udev::{UdevBackend, UdevEvent};
+use smithay::desktop::layer_map_for_output;
 use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
 use smithay::reexports::calloop::EventLoop;
 use smithay::reexports::drm::control::{Device as _, ModeFlags, ModeTypeFlags, connector, crtc};
@@ -157,21 +158,6 @@ pub fn choose_mode_index(
         .unwrap_or(native_idx)
 }
 
-pub struct HardwareBackend {
-    pub session: LibSeatSession,
-    pub renderer: GlesRenderer,
-    pub drm_output: DrmOut,
-    pub manager: OutputManager,
-    pub crtc: crtc::Handle,
-    pub connector_name: String,
-    pub drm_modes: Vec<smithay::reexports::drm::control::Mode>,
-    pub mode_infos: Vec<ModeInfo>,
-    pub applied_mode: ModeInfo,
-    pub vrr: bool,
-    pub paused: bool,
-    pub fd: DrmDeviceFd,
-}
-
 fn connector_name(info: &connector::Info) -> String {
     format!("{:?}-{}", info.interface(), info.interface_id())
 }
@@ -182,6 +168,124 @@ fn wl_mode_from_drm(mode: &smithay::reexports::drm::control::Mode) -> Mode {
         size: (w as i32, h as i32).into(),
         refresh: mode_refresh_mhz(mode),
     }
+}
+
+/// Translate AquaWM input settings onto one libinput device. Unsupported
+/// settings (for example tap-to-click on a physical mouse) are ignored.
+pub(crate) fn configure_libinput_device(
+    device: &mut smithay::reexports::input::Device,
+    cfg: &aquawm_core::config::InputConfig,
+) {
+    use aquawm_core::config::{PointerAcceleration, ScrollMethod as CfgScrollMethod};
+    use smithay::reexports::input::{AccelProfile, ScrollMethod as LibinputScrollMethod};
+
+    let _ = device.config_tap_set_enabled(cfg.tap_to_click);
+    let _ = device.config_tap_set_drag_enabled(cfg.tap_drag);
+    let _ = device.config_scroll_set_natural_scroll_enabled(cfg.natural_scroll);
+    let _ = device.config_dwt_set_enabled(cfg.disable_while_typing);
+    let _ = device.config_left_handed_set(cfg.left_handed);
+    let _ = device.config_middle_emulation_set_enabled(cfg.middle_emulation);
+    let profile = match cfg.pointer_acceleration {
+        PointerAcceleration::Adaptive => AccelProfile::Adaptive,
+        PointerAcceleration::Flat => AccelProfile::Flat,
+    };
+    let _ = device.config_accel_set_profile(profile);
+    let _ = device.config_accel_set_speed(cfg.pointer_speed as f64);
+    let method = match cfg.scroll_method {
+        CfgScrollMethod::NoScroll => LibinputScrollMethod::NoScroll,
+        CfgScrollMethod::TwoFinger => LibinputScrollMethod::TwoFinger,
+        CfgScrollMethod::Edge => LibinputScrollMethod::Edge,
+        CfgScrollMethod::OnButtonDown => LibinputScrollMethod::OnButtonDown,
+    };
+    let _ = device.config_scroll_set_method(method);
+}
+
+pub(crate) fn apply_libinput_config(
+    cfg: &aquawm_core::config::InputConfig,
+    devices: &mut [smithay::reexports::input::Device],
+) {
+    for device in devices {
+        configure_libinput_device(device, cfg);
+    }
+}
+
+pub struct DrmOutputState {
+    pub drm_output: DrmOut,
+    pub crtc: crtc::Handle,
+    pub connector_handle: connector::Handle,
+    pub connector_name: String,
+    pub drm_modes: Vec<smithay::reexports::drm::control::Mode>,
+    pub mode_infos: Vec<ModeInfo>,
+    pub applied_mode: ModeInfo,
+    pub vrr: bool,
+    /// Stable id in `AquaWM::outputs`.
+    pub output_id: u64,
+}
+
+pub struct HardwareBackend {
+    pub session: LibSeatSession,
+    pub renderer: GlesRenderer,
+    pub manager: OutputManager,
+    pub paused: bool,
+    pub fd: DrmDeviceFd,
+    pub device_id: u64,
+    pub outputs: Vec<DrmOutputState>,
+}
+
+struct ConnectorCandidate {
+    handle: connector::Handle,
+    name: String,
+    modes: Vec<smithay::reexports::drm::control::Mode>,
+    mode_infos: Vec<ModeInfo>,
+    phys_w: i32,
+    phys_h: i32,
+}
+
+fn connector_candidates(
+    drm: &DrmDevice,
+) -> Result<Vec<ConnectorCandidate>, Box<dyn std::error::Error>> {
+    let resources = drm.resource_handles()?;
+    let mut out = Vec::new();
+    for handle in resources.connectors().iter().copied() {
+        let info = drm.get_connector(handle, true)?;
+        if info.state() != connector::State::Connected || info.modes().is_empty() {
+            continue;
+        }
+        let modes = info.modes().to_vec();
+        let mode_infos = modes
+            .iter()
+            .map(|m| {
+                let (w, h) = m.size();
+                ModeInfo {
+                    width: w as i32,
+                    height: h as i32,
+                    refresh_mhz: mode_refresh_mhz(m),
+                    preferred: m.mode_type().contains(ModeTypeFlags::PREFERRED),
+                    interlaced: m.flags().contains(ModeFlags::INTERLACE),
+                }
+            })
+            .collect();
+        let (phys_w, phys_h) = info.size().unwrap_or((0, 0));
+        out.push(ConnectorCandidate {
+            handle,
+            name: connector_name(&info),
+            modes,
+            mode_infos,
+            phys_w: phys_w as i32,
+            phys_h: phys_h as i32,
+        });
+    }
+    Ok(out)
+}
+
+fn next_output_position(state: &AquaWM) -> (i32, i32) {
+    let mut x = 0i32;
+    for idx in 0..state.outputs.len() {
+        if let Some(rect) = state.output_rect_for(idx) {
+            x = x.max(rect.x + rect.w);
+        }
+    }
+    (x, 0)
 }
 
 pub fn init_udev(
@@ -247,6 +351,8 @@ pub fn init_udev(
         libinput_backend,
         |mut event, _, data: &mut CalloopData| {
             if let InputEvent::DeviceAdded { device } = &mut event {
+                configure_libinput_device(device, &data.config.input);
+                data.input_devices.push(device.clone());
                 if device.has_capability(DeviceCapability::Keyboard)
                     && let Some(led_state) = data.seat.get_keyboard().map(|k| k.led_state())
                 {
@@ -308,6 +414,9 @@ pub fn init_udev(
                     }
                 }
             }
+            if let InputEvent::DeviceRemoved { device } = &event {
+                data.input_devices.retain(|d| d != device);
+            }
             data.process_input_event(event);
             data.request_redraw();
         },
@@ -332,7 +441,9 @@ pub fn init_udev(
                 let reactivate = if let Some(hw) = data.hardware.as_mut() {
                     hw.paused = false;
                     let result = hw.manager.activate(true);
-                    hw.drm_output.reset_buffers();
+                    for out in &mut hw.outputs {
+                        out.drm_output.reset_buffers();
+                    }
                     Some(result)
                 } else {
                     None
@@ -352,26 +463,65 @@ pub fn init_udev(
         .collect();
     devices.sort_by_key(|(_, path)| path.clone());
 
+    let loop_handle = data.loop_handle.clone();
+    let mut session_for_udev = session.clone();
+    let loop_handle_for_udev = loop_handle.clone();
     event_loop.handle().insert_source(
         udev_backend,
-        |event, _, data: &mut CalloopData| match event {
-            UdevEvent::Added { path, .. } => {
-                let _ = data;
-                info!(
-                    "DRM device hotplug {} ignored (single-output MVP; restart to apply)",
-                    path.display()
-                );
+        move |event, _, data: &mut CalloopData| match event {
+            UdevEvent::Added { device_id, path } => {
+                if data.hardware.is_none() {
+                    match create_gpu_backend(
+                        &loop_handle_for_udev,
+                        data,
+                        &mut session_for_udev,
+                        device_id,
+                        &path,
+                    ) {
+                        Ok(()) => info!("DRM device {} initialized", path.display()),
+                        Err(e) => warn!("DRM device {} failed: {e}", path.display()),
+                    }
+                } else {
+                    info!(
+                        "DRM device hotplug {} ignored (multi-GPU hotplug is not yet supported)",
+                        path.display()
+                    );
+                }
             }
-            UdevEvent::Removed { .. } => {
-                warn!("DRM device removed; keeping last frame");
+            UdevEvent::Changed { device_id } => {
+                if data
+                    .hardware
+                    .as_ref()
+                    .is_some_and(|hw| hw.device_id == device_id)
+                {
+                    sync_connectors(data);
+                }
             }
-            UdevEvent::Changed { .. } => {}
+            UdevEvent::Removed { device_id } => {
+                if data
+                    .hardware
+                    .as_ref()
+                    .is_some_and(|hw| hw.device_id == device_id)
+                {
+                    warn!("DRM device removed; clearing outputs");
+                    let ids: Vec<u64> = data.outputs.iter().map(|entry| entry.id).collect();
+                    for id in ids {
+                        if let Some(entry) = data.output_entry(id) {
+                            let name = entry.output.name();
+                            data.remove_output(id);
+                            data.notify(aquawm_proto::Event::OutputRemoved { name });
+                        }
+                    }
+                    data.hardware = None;
+                    data.touch_scene();
+                }
+            }
         },
     )?;
 
     let mut added = false;
-    for (_, path) in devices {
-        match create_and_store_hardware(event_loop, data, &mut session, &path) {
+    for (device_id, path) in devices {
+        match create_gpu_backend(&loop_handle, data, &mut session, device_id, &path) {
             Ok(()) => {
                 added = true;
                 break;
@@ -387,10 +537,11 @@ pub fn init_udev(
     Ok(())
 }
 
-fn create_and_store_hardware(
-    event_loop: &mut EventLoop<CalloopData>,
+fn create_gpu_backend(
+    loop_handle: &smithay::reexports::calloop::LoopHandle<'static, CalloopData>,
     data: &mut CalloopData,
     session: &mut LibSeatSession,
+    device_id: u64,
     path: &std::path::Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let fd_owned = session.open(
@@ -399,51 +550,8 @@ fn create_and_store_hardware(
     )?;
     let fd = DrmDeviceFd::new(DeviceFd::from(fd_owned));
     let (drm, notifier) = DrmDevice::new(fd.clone(), true)?;
-    let gamma_fd = fd.clone();
 
-    // Pick the first connected connector with modes and the first CRTC.
-    let resources = drm.resource_handles()?;
-    let connector_handles = resources.connectors().to_vec();
-    let mut chosen: Option<(connector::Handle, connector::Info)> = None;
-    for handle in connector_handles {
-        let info = drm.get_connector(handle, true)?;
-        if info.state() == connector::State::Connected && !info.modes().is_empty() {
-            chosen = Some((handle, info));
-            break;
-        }
-    }
-    let Some((connector_handle, connector_info)) = chosen else {
-        return Err("no connected connector with modes".into());
-    };
-    let crtc = *resources.crtcs().first().ok_or("no CRTC available")?;
-    let gamma_size = fd
-        .get_crtc(crtc)
-        .map(|info| info.gamma_length())
-        .unwrap_or(0);
-    if gamma_size > 0 {
-        data.gamma_size = gamma_size;
-    }
-    let name = connector_name(&connector_info);
-    let mode_list = connector_info.modes().to_vec();
-    let mode_infos: Vec<ModeInfo> = mode_list
-        .iter()
-        .map(|m| {
-            let (w, h) = m.size();
-            ModeInfo {
-                width: w as i32,
-                height: h as i32,
-                refresh_mhz: mode_refresh_mhz(m),
-                preferred: m.mode_type().contains(ModeTypeFlags::PREFERRED),
-                interlaced: m.flags().contains(ModeFlags::INTERLACE),
-            }
-        })
-        .collect();
-    let mode_id = choose_mode_index(&mode_infos, &data.config.outputs, &name);
-    let drm_mode = mode_list[mode_id];
-    let wl_mode = wl_mode_from_drm(&drm_mode);
-    let planes = drm.planes(&crtc).ok();
-
-    let gbm = GbmDevice::new(fd)?;
+    let gbm = GbmDevice::new(fd.clone())?;
     let egl_display = aquawm_egl::new_egl_display(gbm.clone())?;
     let egl_device = EGLDevice::device_for_display(&egl_display)?;
     if egl_device.is_software() {
@@ -452,7 +560,7 @@ fn create_and_store_hardware(
     let render_node = egl_device.try_get_render_node().ok().flatten();
     let dmabuf_device = render_node.as_ref().map(|node| node.dev_id());
     let context = EGLContext::new(&egl_display)?;
-    let mut renderer = aquawm_egl::new_gles_renderer(context)?;
+    let renderer = aquawm_egl::new_gles_renderer(context)?;
     let render_format_set = renderer.egl_context().dmabuf_render_formats().clone();
     data.enable_dmabuf(renderer.dmabuf_formats(), render_format_set, dmabuf_device);
     let render_formats: Vec<_> = renderer
@@ -466,7 +574,7 @@ fn create_and_store_hardware(
         GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
     );
     let exporter = GbmFramebufferExporter::new(gbm.clone(), render_node);
-    let mut manager = DrmOutputManager::new(
+    let manager = DrmOutputManager::new(
         drm,
         allocator,
         exporter,
@@ -475,73 +583,47 @@ fn create_and_store_hardware(
         render_formats,
     );
 
-    let (phys_w, phys_h) = connector_info.size().unwrap_or((0, 0));
-    let output = Output::new(
-        name.clone(),
-        PhysicalProperties {
-            size: (phys_w as i32, phys_h as i32).into(),
-            subpixel: Subpixel::Unknown,
-            make: "DRM".into(),
-            model: "Display".into(),
-        },
-    );
-    let _global = output.create_global::<AquaWM>(&data.display_handle);
-    output.set_preferred(wl_mode);
-    let initial_scale = data.config.output_scale(&name) as f64;
-    output.change_current_state(
-        Some(wl_mode),
-        Some(Transform::Normal),
-        Some(Scale::Fractional(initial_scale)),
-        Some((0, 0).into()),
-    );
-
-    let drm_output = manager.initialize_output::<GlesRenderer, OutputElement>(
-        crtc,
-        drm_mode,
-        &[connector_handle],
-        &output,
-        planes,
-        &mut renderer,
-        &DrmOutputRenderElements::default(),
-    )?;
-
-    let old_output = std::mem::replace(&mut data.output, output.clone());
-    data.space.unmap_output(&old_output);
-    data.space.map_output(&output, (0, 0));
-    data.sync_output_scale();
-    data.arrange();
-
-    let applied_mode = mode_infos[mode_id];
     data.hardware = Some(HardwareBackend {
         session: session.clone(),
         renderer,
-        drm_output,
         manager,
-        crtc,
-        connector_name: name,
-        drm_modes: mode_list,
-        mode_infos,
-        applied_mode,
-        vrr: false,
         paused: false,
-        fd: gamma_fd,
+        fd,
+        device_id,
+        outputs: Vec::new(),
     });
 
-    let handle = event_loop.handle();
-    handle.insert_source(
+    sync_connectors(data);
+    if data
+        .hardware
+        .as_ref()
+        .is_none_or(|hw| hw.outputs.is_empty())
+    {
+        data.hardware = None;
+        return Err("no connected connector with modes".into());
+    }
+
+    loop_handle.insert_source(
         notifier,
         move |event, _metadata: &mut Option<DrmEventMetadata>, data: &mut CalloopData| match event {
             DrmEvent::VBlank(vblank_crtc) => {
-                let matches = data
-                    .hardware
-                    .as_ref()
-                    .map(|hw| hw.crtc == vblank_crtc && !hw.paused)
-                    .unwrap_or(false);
+                let matches = data.hardware.as_ref().is_some_and(|hw| {
+                    !hw.paused && hw.outputs.iter().any(|out| out.crtc == vblank_crtc)
+                });
                 if matches {
-                    if let Some(hw) = data.hardware.as_mut() {
-                        let _ = hw.drm_output.frame_submitted();
+                    data.tick_animations();
+                    data.ensure_wallpaper();
+                    let Some(mut hw) = data.hardware.take() else {
+                        return;
+                    };
+                    if let Some(out) = hw.outputs.iter_mut().find(|out| out.crtc == vblank_crtc) {
+                        let _ = out.drm_output.frame_submitted();
                     }
-                    render_hardware(data);
+                    let needs_tick = render_hardware_outputs(&mut hw, data, Some(vblank_crtc));
+                    data.hardware = Some(hw);
+                    if needs_tick && data.has_running_animations() {
+                        data.request_redraw_after(std::time::Duration::from_millis(16));
+                    }
                 }
             }
             DrmEvent::Error(err) => error!("DRM event error: {err}"),
@@ -550,79 +632,263 @@ fn create_and_store_hardware(
     Ok(())
 }
 
-/// Apply configured fixed output modes from `config.outputs` to the DRM
-/// output. Called at startup and after a configuration snapshot is applied.
-pub fn sync_output_mode(data: &mut CalloopData) {
-    let Some(hw) = data.hardware.as_mut() else {
+fn sync_connectors(state: &mut CalloopData) {
+    let Some(mut hw) = state.hardware.take() else {
         return;
     };
-    if hw.paused || hw.mode_infos.is_empty() {
-        return;
-    }
-    let idx = choose_mode_index(&hw.mode_infos, &data.config.outputs, &hw.connector_name);
-    let desired = hw.mode_infos[idx];
-    if desired == hw.applied_mode {
-        return;
-    }
-    let Some(mode) = hw.drm_modes.get(idx).copied() else {
-        return;
+    let candidates = match connector_candidates(hw.manager.device()) {
+        Ok(c) => c,
+        Err(e) => {
+            warn!("DRM connector scan failed: {e}");
+            state.hardware = Some(hw);
+            return;
+        }
     };
-    let result = hw.drm_output.use_mode(
-        mode,
-        &mut hw.renderer,
-        &DrmOutputRenderElements::<GlesRenderer, OutputElement>::default(),
-    );
-    match result {
-        Ok(()) => {
-            hw.applied_mode = desired;
-            let wl_mode = wl_mode_from_drm(&mode);
-            info!(
-                "output {}: applied mode {}x{}@{} mHz",
-                hw.connector_name, desired.width, desired.height, desired.refresh_mhz
+    if !candidates.is_empty() {
+        state.remove_placeholder_outputs();
+    }
+    let resources = match hw.manager.device().resource_handles() {
+        Ok(r) => r,
+        Err(e) => {
+            warn!("DRM resource scan failed: {e}");
+            state.hardware = Some(hw);
+            return;
+        }
+    };
+
+    let mut removed_names = Vec::new();
+    let mut i = 0;
+    while i < hw.outputs.len() {
+        let name = hw.outputs[i].connector_name.clone();
+        if !candidates.iter().any(|c| c.name == name) {
+            let out = hw.outputs.remove(i);
+            let _ = state.remove_output(out.output_id);
+            removed_names.push(name);
+        } else {
+            i += 1;
+        }
+    }
+    for name in removed_names {
+        info!("output {name}: disconnected");
+        state.notify(aquawm_proto::Event::OutputRemoved { name });
+    }
+
+    let free_crtcs: Vec<crtc::Handle> = resources
+        .crtcs()
+        .iter()
+        .copied()
+        .filter(|c| !hw.outputs.iter().any(|out| out.crtc == *c))
+        .collect();
+
+    let config_outputs = state.config.outputs.clone();
+    for candidate in candidates {
+        if hw
+            .outputs
+            .iter()
+            .any(|out| out.connector_name == candidate.name)
+        {
+            continue;
+        }
+        let mut added = false;
+        for crtc in &free_crtcs {
+            if hw.outputs.iter().any(|out| out.crtc == *crtc) {
+                continue;
+            }
+            let mode_id =
+                choose_mode_index(&candidate.mode_infos, &config_outputs, &candidate.name);
+            let drm_mode = candidate.modes[mode_id];
+            let wl_mode = wl_mode_from_drm(&drm_mode);
+            let output = Output::new(
+                candidate.name.clone(),
+                PhysicalProperties {
+                    size: (candidate.phys_w, candidate.phys_h).into(),
+                    subpixel: Subpixel::Unknown,
+                    make: "DRM".into(),
+                    model: "Display".into(),
+                },
             );
-            let scale = data.config.output_scale(&hw.connector_name) as f64;
-            data.output.change_current_state(
+            output.set_preferred(wl_mode);
+            let initial_scale = state.config.output_scale(&candidate.name) as f64;
+            output.change_current_state(
                 Some(wl_mode),
                 Some(Transform::Normal),
-                Some(Scale::Fractional(scale)),
+                Some(Scale::Fractional(initial_scale)),
                 None,
             );
-            data.shaders.rounded = None;
-            data.shaders.blur_down = None;
-            data.shaders.blur_up = None;
-            data.shaders.border = None;
-            data.shaders.shadow = None;
-            smithay::desktop::layer_map_for_output(&data.output).arrange();
-            data.arrange();
-            if data.gamma_lut.is_some() {
-                data.gamma_dirty = true;
+            let planes = hw.manager.device().planes(crtc).ok();
+            let result = hw.manager.initialize_output::<GlesRenderer, OutputElement>(
+                *crtc,
+                drm_mode,
+                &[candidate.handle],
+                &output,
+                planes,
+                &mut hw.renderer,
+                &DrmOutputRenderElements::default(),
+            );
+            match result {
+                Ok(drm_output) => {
+                    let _global = output.create_global::<AquaWM>(&state.display_handle);
+                    let pos = next_output_position(state);
+                    let output_id = state.add_output(output.clone(), pos);
+                    let mode = wl_mode;
+                    if let Some(entry) = state.output_entry(output_id) {
+                        state.notify(aquawm_proto::Event::OutputAdded {
+                            output: aquawm_proto::OutputState {
+                                name: candidate.name.clone(),
+                                width: mode.size.w,
+                                height: mode.size.h,
+                                refresh_mhz: mode.refresh,
+                                vrr: false,
+                                active_workspace: entry.active_workspace,
+                                focused: entry.id == state.active_output,
+                            },
+                        });
+                    }
+                    info!(
+                        "output {}: mapped at {:?} mode {}x{}@{} mHz (#{output_id})",
+                        candidate.name, pos, candidate.phys_w, candidate.phys_h, wl_mode.refresh
+                    );
+                    hw.outputs.push(DrmOutputState {
+                        drm_output,
+                        crtc: *crtc,
+                        connector_handle: candidate.handle,
+                        connector_name: candidate.name.clone(),
+                        drm_modes: candidate.modes.clone(),
+                        mode_infos: candidate.mode_infos.clone(),
+                        applied_mode: candidate.mode_infos[mode_id],
+                        vrr: false,
+                        output_id,
+                    });
+                    state.sync_all_output_scales();
+                    state.arrange();
+                    added = true;
+                    break;
+                }
+                Err(e) => {
+                    warn!(
+                        "output {}: CRTC {:?} initialization failed: {e}",
+                        candidate.name, crtc
+                    );
+                }
             }
         }
-        Err(e) => {
-            warn!(
-                "output {}: mode {}x{}@{} mHz rejected: {e}",
-                hw.connector_name, desired.width, desired.height, desired.refresh_mhz
-            );
+        if !added {
+            warn!("output {}: no usable free CRTC", candidate.name);
         }
+    }
+
+    state.hardware = Some(hw);
+    state.touch_scene();
+    state.request_redraw();
+}
+
+/// Apply configured fixed output modes from `config.outputs` to all DRM
+/// outputs. Called at startup and after a configuration snapshot is applied.
+pub fn sync_output_mode(data: &mut CalloopData) {
+    let Some(mut hw) = data.hardware.take() else {
+        return;
+    };
+    if hw.paused {
+        data.hardware = Some(hw);
+        return;
+    }
+    let mut changed_any = false;
+    let mut modes_changed = false;
+    {
+        let HardwareBackend {
+            renderer, outputs, ..
+        } = &mut hw;
+        for out in outputs.iter_mut() {
+            if out.mode_infos.is_empty() {
+                continue;
+            }
+            let idx = choose_mode_index(&out.mode_infos, &data.config.outputs, &out.connector_name);
+            let desired = out.mode_infos[idx];
+            if desired == out.applied_mode {
+                continue;
+            }
+            let Some(mode) = out.drm_modes.get(idx).copied() else {
+                continue;
+            };
+            let result = out.drm_output.use_mode(
+                mode,
+                renderer,
+                &DrmOutputRenderElements::<GlesRenderer, OutputElement>::default(),
+            );
+            match result {
+                Ok(()) => {
+                    out.applied_mode = desired;
+                    let wl_mode = wl_mode_from_drm(&mode);
+                    if let Some(entry) = data
+                        .outputs
+                        .iter_mut()
+                        .find(|entry| entry.id == out.output_id)
+                    {
+                        entry.output.change_current_state(
+                            Some(wl_mode),
+                            Some(Transform::Normal),
+                            None,
+                            None,
+                        );
+                        layer_map_for_output(&entry.output).arrange();
+                    }
+                    info!(
+                        "output {}: applied mode {}x{}@{} mHz",
+                        out.connector_name, desired.width, desired.height, desired.refresh_mhz
+                    );
+                    modes_changed = true;
+                    changed_any = true;
+                }
+                Err(e) => {
+                    warn!(
+                        "output {}: mode {}x{}@{} mHz rejected: {e}",
+                        out.connector_name, desired.width, desired.height, desired.refresh_mhz
+                    );
+                }
+            }
+        }
+    }
+    data.hardware = Some(hw);
+    if changed_any {
+        for idx in 0..data.outputs.len() {
+            data.sync_output_scale_at(idx);
+        }
+        data.update_surface_scales();
+        data.arrange();
+        if data.gamma_lut.is_some() {
+            data.gamma_dirty = true;
+        }
+    }
+    if modes_changed {
+        // Shader caches are tied to the renderer context, not the mode, but
+        // resetting them is harmless and matches previous mode-change behavior.
+        data.shaders.rounded = None;
+        data.shaders.blur_down = None;
+        data.shaders.blur_up = None;
+        data.shaders.blur_mask = None;
+        data.shaders.border = None;
+        data.shaders.shadow = None;
     }
 }
 
-/// Apply the pending gamma LUT to the DRM CRTC if it changed.
+/// Apply the pending gamma LUT to every DRM CRTC if it changed.
 pub(crate) fn apply_gamma(data: &mut CalloopData) {
     let Some(lut) = data.gamma_lut.clone() else {
-        // Reset to a linear ramp when the control was destroyed.
         if data.gamma_dirty {
             data.gamma_dirty = false;
-            if let Some(hw) = data.hardware.as_mut()
+            if let Some(hw) = data.hardware.as_ref()
                 && !hw.paused
-                && let Ok(info) = hw.fd.get_crtc(hw.crtc)
             {
-                let len = info.gamma_length() as usize;
-                if len > 0 {
-                    let linear: Vec<u16> = (0..len)
-                        .map(|i| ((i as u64 * 65535) / (len as u64 - 1).max(1)) as u16)
-                        .collect();
-                    let _ = hw.fd.set_gamma(hw.crtc, &linear, &linear, &linear);
+                for out in &hw.outputs {
+                    if let Ok(info) = hw.fd.get_crtc(out.crtc) {
+                        let len = info.gamma_length() as usize;
+                        if len > 0 {
+                            let linear: Vec<u16> = (0..len)
+                                .map(|i| ((i as u64 * 65535) / (len as u64 - 1).max(1)) as u16)
+                                .collect();
+                            let _ = hw.fd.set_gamma(out.crtc, &linear, &linear, &linear);
+                        }
+                    }
                 }
             }
         }
@@ -632,25 +898,27 @@ pub(crate) fn apply_gamma(data: &mut CalloopData) {
         return;
     }
     data.gamma_dirty = false;
-    let Some(hw) = data.hardware.as_mut() else {
+    let Some(hw) = data.hardware.as_ref() else {
         return;
     };
     if hw.paused {
         return;
     }
-    let len = match hw.fd.get_crtc(hw.crtc) {
-        Ok(info) => info.gamma_length() as usize,
-        Err(e) => {
-            warn!("gamma: cannot query CRTC: {e}");
-            return;
+    for out in &hw.outputs {
+        let len = match hw.fd.get_crtc(out.crtc) {
+            Ok(info) => info.gamma_length() as usize,
+            Err(e) => {
+                warn!("gamma: cannot query CRTC: {e}");
+                continue;
+            }
+        };
+        if len == 0 || lut.red.len() != len || lut.green.len() != len || lut.blue.len() != len {
+            warn!("gamma: table size mismatch (hardware {len})");
+            continue;
         }
-    };
-    if len == 0 || lut.red.len() != len || lut.green.len() != len || lut.blue.len() != len {
-        warn!("gamma: table size mismatch (hardware {len})");
-        return;
-    }
-    if let Err(e) = hw.fd.set_gamma(hw.crtc, &lut.red, &lut.green, &lut.blue) {
-        warn!("gamma: set_gamma failed: {e}");
+        if let Err(e) = hw.fd.set_gamma(out.crtc, &lut.red, &lut.green, &lut.blue) {
+            warn!("gamma: set_gamma failed: {e}");
+        }
     }
 }
 
@@ -662,53 +930,76 @@ pub(crate) fn render_hardware(data: &mut CalloopData) {
         data.hardware = Some(hw);
         return;
     }
-    let needs_animation_tick = render_hardware_inner(&mut hw, data);
+    data.tick_animations();
+    data.ensure_wallpaper();
+    let needs_animation_tick = render_hardware_outputs(&mut hw, data, None);
     data.hardware = Some(hw);
     if needs_animation_tick && data.has_running_animations() {
         data.request_redraw_after(std::time::Duration::from_millis(16));
     }
 }
 
-fn render_hardware_inner(hw: &mut HardwareBackend, state: &mut AquaWM) -> bool {
-    state.tick_animations();
-    state.ensure_wallpaper();
-    let Some(mode) = state.output.current_mode() else {
+fn render_hardware_outputs(
+    hw: &mut HardwareBackend,
+    state: &mut AquaWM,
+    only_crtc: Option<crtc::Handle>,
+) -> bool {
+    let HardwareBackend {
+        renderer,
+        outputs,
+        paused,
+        ..
+    } = hw;
+    if *paused {
         return false;
-    };
-    let logical_size: Size<i32, Logical> = state
-        .space
-        .output_geometry(&state.output)
-        .map(|geo| geo.size)
-        .unwrap_or_else(|| (mode.size.w, mode.size.h).into());
-    state.ensure_warnbar(logical_size.w);
-
-    // VRR: 0 off, 1 always, 2 fullscreen-only. Only commit on intent changes.
-    let vrr_want = match state.config.vrr {
-        1 => true,
-        2 => state
-            .views
-            .iter()
-            .any(|v| v.fullscreen && v.workspace == state.active_workspace && v.window.alive()),
-        _ => false,
-    };
-    if vrr_want != hw.vrr {
-        let result = hw
-            .drm_output
-            .with_compositor(|compositor| compositor.use_vrr(vrr_want));
-        match result {
-            Ok(()) => {
-                hw.vrr = vrr_want;
-                state.vrr_active = vrr_want;
-            }
-            Err(e) => warn!("DRM VRR toggle failed: {e}"),
-        }
     }
-
     let mut needs_animation_tick = false;
-    let rendered = {
-        let elements = render::build_output_elements(&mut hw.renderer, state, logical_size);
-        match hw.drm_output.render_frame(
-            &mut hw.renderer,
+    for out in outputs.iter_mut() {
+        if only_crtc.is_some_and(|crtc| crtc != out.crtc) {
+            continue;
+        }
+        let Some(output_idx) = state.output_index_by_id(out.output_id) else {
+            continue;
+        };
+        let output = state.outputs[output_idx].output.clone();
+        let Some(mode) = output.current_mode() else {
+            continue;
+        };
+        let logical_size: Size<i32, Logical> = state
+            .space
+            .output_geometry(&output)
+            .map(|geo| geo.size)
+            .unwrap_or_else(|| (mode.size.w, mode.size.h).into());
+        state.ensure_warnbar(logical_size.w);
+
+        // VRR: 0 off, 1 always, 2 fullscreen-only. Only commit on intent changes.
+        let vrr_want = match state.config.vrr {
+            1 => true,
+            2 => state.views.iter().any(|v| {
+                v.fullscreen
+                    && v.output == out.output_id
+                    && v.workspace == state.outputs[output_idx].active_workspace
+                    && v.window.alive()
+            }),
+            _ => false,
+        };
+        if vrr_want != out.vrr {
+            let result = out
+                .drm_output
+                .with_compositor(|compositor| compositor.use_vrr(vrr_want));
+            match result {
+                Ok(()) => {
+                    out.vrr = vrr_want;
+                    state.outputs[output_idx].vrr_active = vrr_want;
+                }
+                Err(e) => warn!("DRM VRR toggle failed: {e}"),
+            }
+        }
+
+        let mut rendered = false;
+        let elements = render::build_output_elements(renderer, state, output_idx, logical_size);
+        match out.drm_output.render_frame(
+            renderer,
             &elements,
             [0.055, 0.065, 0.09, 1.0],
             FrameFlags::DEFAULT,
@@ -717,42 +1008,45 @@ fn render_hardware_inner(hw: &mut HardwareBackend, state: &mut AquaWM) -> bool {
                 let is_empty = result.is_empty;
                 drop(result);
                 if !is_empty {
-                    if let Err(e) = hw.drm_output.queue_frame(()) {
+                    if let Err(e) = out.drm_output.queue_frame(()) {
                         warn!("DRM queue_frame failed: {e}");
                     }
                 } else {
-                    // Smithay does not schedule a VBlank for an empty frame;
-                    // if an animation is still running, tick it ourselves.
                     needs_animation_tick = true;
                 }
-                true
+                rendered = true;
             }
             Err(e) => {
                 warn!("DRM render_frame failed: {e}");
-                false
             }
         }
-    };
-    if rendered {
-        let elapsed = state.start_time.elapsed();
-        let output = state.output.clone();
-        state.space.elements().for_each(|window| {
-            window.send_frame(&output, elapsed, Some(std::time::Duration::ZERO), |_, _| {
-                Some(output.clone())
-            })
-        });
-        {
-            let map = smithay::desktop::layer_map_for_output(&output);
-            for layer in map.layers() {
-                layer.send_frame(&output, elapsed, Some(std::time::Duration::ZERO), |_, _| {
-                    Some(output.clone())
-                });
+        if rendered {
+            let elapsed = state.start_time.elapsed();
+            for view in state
+                .views
+                .iter()
+                .filter(|view| view.output == out.output_id && view.window.alive())
+            {
+                view.window.send_frame(
+                    &output,
+                    elapsed,
+                    Some(std::time::Duration::ZERO),
+                    |_, _| Some(output.clone()),
+                );
             }
+            {
+                let map = smithay::desktop::layer_map_for_output(&output);
+                for layer in map.layers() {
+                    layer.send_frame(&output, elapsed, Some(std::time::Duration::ZERO), |_, _| {
+                        Some(output.clone())
+                    });
+                }
+            }
+            state.space.refresh();
+            state.popups.cleanup();
+            state.present_presentation_feedback_for(output_idx);
+            let _ = state.display_handle.flush_clients();
         }
-        state.space.refresh();
-        state.popups.cleanup();
-        state.present_presentation_feedback();
-        let _ = state.display_handle.flush_clients();
     }
     needs_animation_tick
 }

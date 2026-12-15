@@ -23,6 +23,7 @@ pub struct ScreencopyState {
 }
 
 pub struct FrameData {
+    pub output_id: u64,
     pub region: Rectangle<i32, Logical>,
     pub overlay_cursor: bool,
     pub used: AtomicBool,
@@ -31,16 +32,22 @@ pub struct FrameData {
 pub struct PendingScreencopy {
     pub frame: ZwlrScreencopyFrameV1,
     pub buffer: WlBuffer,
+    pub output_id: u64,
     pub region: Rectangle<i32, Logical>,
     pub overlay_cursor: bool,
     pub with_damage: bool,
 }
 
-/// Convert a protocol `WlOutput` into the compositor's logical output size.
-pub fn output_size(state: &AquaWM) -> Size<i32, Logical> {
+/// Logical size of a specific output, or the active output if it vanished.
+pub fn output_size_for(state: &AquaWM, output_id: u64) -> Size<i32, Logical> {
     state
-        .output
-        .current_mode()
+        .output_entry(output_id)
+        .and_then(|entry| entry.output.current_mode())
+        .or_else(|| {
+            state
+                .active_output_ref()
+                .and_then(|output| output.current_mode())
+        })
         .map(|mode| (mode.size.w, mode.size.h).into())
         .unwrap_or_else(|| (1280, 800).into())
 }
@@ -65,12 +72,13 @@ fn send_shm_buffer_event(
     state: &AquaWM,
     frame: &ZwlrScreencopyFrameV1,
     protocol_version: u32,
+    output_id: u64,
     region: Rectangle<i32, Logical>,
 ) {
-    let logical = output_size(state);
+    let logical = output_size_for(state, output_id);
     let (phys_w, phys_h) = state
-        .output
-        .current_mode()
+        .output_entry(output_id)
+        .and_then(|entry| entry.output.current_mode())
         .map(|mode| (mode.size.w.max(1), mode.size.h.max(1)))
         .unwrap_or((logical.w.max(1), logical.h.max(1)));
     let ratio_x = phys_w as f64 / logical.w.max(1) as f64;
@@ -143,40 +151,48 @@ impl Dispatch<ZwlrScreencopyManagerV1, (), AquaWM> for ScreencopyState {
             zwlr_screencopy_manager_v1::Request::CaptureOutput {
                 frame,
                 overlay_cursor,
-                output: _output,
+                output,
             } => {
-                let out = output_size(state);
+                let output_id = state
+                    .output_id_for_wl(&output)
+                    .unwrap_or_else(|| state.active_output_id());
+                let out = output_size_for(state, output_id);
                 let region = Rectangle::from_size(out);
                 let frame = data_init.init(
                     frame,
                     FrameData {
+                        output_id,
                         region,
                         overlay_cursor: overlay_cursor != 0,
                         used: AtomicBool::new(false),
                     },
                 );
-                send_shm_buffer_event(state, &frame, manager.version(), region);
+                send_shm_buffer_event(state, &frame, manager.version(), output_id, region);
             }
             zwlr_screencopy_manager_v1::Request::CaptureOutputRegion {
                 frame,
                 overlay_cursor,
-                output: _output,
+                output,
                 x,
                 y,
                 width,
                 height,
             } => {
-                let out = output_size(state);
+                let output_id = state
+                    .output_id_for_wl(&output)
+                    .unwrap_or_else(|| state.active_output_id());
+                let out = output_size_for(state, output_id);
                 let region = clipped_region(out, x, y, width, height);
                 let frame = data_init.init(
                     frame,
                     FrameData {
+                        output_id,
                         region,
                         overlay_cursor: overlay_cursor != 0,
                         used: AtomicBool::new(false),
                     },
                 );
-                send_shm_buffer_event(state, &frame, manager.version(), region);
+                send_shm_buffer_event(state, &frame, manager.version(), output_id, region);
                 if region.size.w <= 0 || region.size.h <= 0 {
                     frame.failed();
                 }
@@ -235,6 +251,7 @@ fn queue_capture(
     state.pending_screencopies.push(PendingScreencopy {
         frame: frame.clone(),
         buffer,
+        output_id: data.output_id,
         region: data.region,
         overlay_cursor: data.overlay_cursor,
         with_damage,

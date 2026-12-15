@@ -12,7 +12,7 @@ use smithay::output::Mode;
 use smithay::reexports::calloop::EventLoop;
 use smithay::reexports::winit::dpi::LogicalSize;
 use smithay::reexports::winit::window::Window as WinitWindow;
-use smithay::utils::{Logical, Rectangle, Size, Transform};
+use smithay::utils::{IsAlive, Logical, Rectangle, Size, Transform};
 use std::time::Duration;
 use tracing::warn;
 
@@ -42,20 +42,24 @@ pub fn init_winit(
         size: backend.window_size(),
         refresh: 60_000,
     };
-    let _global = state
-        .output
-        .create_global::<crate::state::AquaWM>(&state.display_handle);
-    state.output.set_preferred(mode);
+    let output = state
+        .outputs
+        .first()
+        .map(|entry| entry.output.clone())
+        .ok_or("no initial output")?;
+    if let Some(entry) = state.outputs.first_mut() {
+        entry.is_placeholder = false;
+    }
+    let _global = output.create_global::<crate::state::AquaWM>(&state.display_handle);
+    output.set_preferred(mode);
     // The winit/EGL window surface presents with an inverted Y axis; the
     // output transform compensates so logical compositor coordinates render
     // upright (same convention as Smithay's anvil/smallvil winit backends).
-    state
-        .output
-        .change_current_state(Some(mode), Some(Transform::Flipped180), None, None);
-    state.sync_output_scale();
-    state.space.map_output(&state.output, (0, 0));
+    output.change_current_state(Some(mode), Some(Transform::Flipped180), None, None);
+    state.sync_all_output_scales();
+    state.space.map_output(&output, (0, 0));
     state.arrange();
-    let mut damage_tracker = OutputDamageTracker::from_output(&state.output);
+    let mut damage_tracker = OutputDamageTracker::from_output(&output);
 
     event_loop
         .handle()
@@ -63,16 +67,12 @@ pub fn init_winit(
             let state = &mut *data;
             match event {
                 WinitEvent::Resized { size, .. } => {
-                    state.output.change_current_state(
-                        Some(Mode {
-                            size,
-                            refresh: 60_000,
-                        }),
-                        None,
-                        None,
-                        None,
-                    );
-                    layer_map_for_output(&state.output).arrange();
+                    let mode = Mode {
+                        size,
+                        refresh: 60_000,
+                    };
+                    output.change_current_state(Some(mode), None, None, None);
+                    layer_map_for_output(&output).arrange();
                     state.arrange();
                     state.space.refresh();
                     backend.window().request_redraw();
@@ -83,7 +83,7 @@ pub fn init_winit(
                     let damage = Rectangle::from_size(window_size);
                     let logical_size: Size<i32, Logical> = state
                         .space
-                        .output_geometry(&state.output)
+                        .output_geometry(&output)
                         .map(|geo| geo.size)
                         .unwrap_or_else(|| (window_size.w, window_size.h).into());
                     state.tick_animations();
@@ -97,7 +97,8 @@ pub fn init_winit(
                                 return;
                             }
                         };
-                        let elements = render::build_output_elements(renderer, state, logical_size);
+                        let elements =
+                            render::build_output_elements(renderer, state, 0, logical_size);
                         if let Err(e) = damage_tracker.render_output(
                             renderer,
                             &mut framebuffer,
@@ -111,15 +112,20 @@ pub fn init_winit(
                     if let Err(e) = backend.submit(Some(&[damage])) {
                         warn!("winit backend submit failed: {e}");
                     }
-                    state.present_presentation_feedback();
+                    state.present_presentation_feedback_for(0);
 
                     let elapsed = state.start_time.elapsed();
-                    let output = state.output.clone();
-                    state.space.elements().for_each(|window| {
-                        window.send_frame(&output, elapsed, Some(Duration::ZERO), |_, _| {
-                            Some(output.clone())
-                        })
-                    });
+                    let output_id = state.outputs.first().map(|entry| entry.id).unwrap_or(0);
+                    for view in state
+                        .views
+                        .iter()
+                        .filter(|view| view.output == output_id && view.window.alive())
+                    {
+                        view.window
+                            .send_frame(&output, elapsed, Some(Duration::ZERO), |_, _| {
+                                Some(output.clone())
+                            });
+                    }
                     {
                         let map = layer_map_for_output(&output);
                         for layer in map.layers() {

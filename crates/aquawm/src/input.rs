@@ -113,11 +113,23 @@ impl AquaWM {
                 if self.pointer_locked() {
                     return;
                 }
-                let Some(output_geo) = self.space.output_geometry(&self.output) else {
+                let Some(bounds) = self.desktop_bounds() else {
                     return;
                 };
-                let pos = event.position_transformed(output_geo.size) + output_geo.loc.to_f64();
+                let size = smithay::utils::Size::<i32, smithay::utils::Logical>::from((
+                    bounds.w, bounds.h,
+                ));
+                let pos = event.position_transformed(size)
+                    + smithay::utils::Point::<f64, smithay::utils::Logical>::from((
+                        bounds.x as f64,
+                        bounds.y as f64,
+                    ));
                 self.pointer_location = pos;
+                if let Some(idx) = self.output_at(pos)
+                    && let Some(entry) = self.outputs.get(idx)
+                {
+                    self.active_output = entry.id;
+                }
                 let serial = SERIAL_COUNTER.next_serial();
                 let under = self.pointer_focus_under(pos);
                 let Some(pointer) = self.seat.get_pointer() else {
@@ -143,6 +155,12 @@ impl AquaWM {
                 };
                 let location = pointer.current_location();
                 self.pointer_location = location;
+                if button_state == ButtonState::Pressed
+                    && let Some(idx) = self.output_at(location)
+                    && let Some(entry) = self.outputs.get(idx)
+                {
+                    self.active_output = entry.id;
+                }
                 let mut hit_view_id = None;
                 if button_state == ButtonState::Pressed && !pointer.is_grabbed() {
                     if let Some((_, _, layer)) = self.layer_above_windows_under(location) {
@@ -242,21 +260,26 @@ impl AquaWM {
             }
             InputEvent::PointerMotion { event, .. } => {
                 let delta = event.delta();
-                let Some(output_geo) = self.output_rect() else {
+                let Some(bounds) = self.desktop_bounds() else {
                     return;
                 };
-                // Clamp the pointer to the output so relative devices cannot
-                // wander off-screen where no surface can be focused.
+                // Clamp the pointer to the desktop bounds so relative devices
+                // cannot wander into dead space outside all outputs.
                 let nx = (self.pointer_location.x + delta.x).clamp(
-                    output_geo.x as f64,
-                    (output_geo.x + output_geo.w - 1).max(output_geo.x) as f64,
+                    bounds.x as f64,
+                    (bounds.x + bounds.w - 1).max(bounds.x) as f64,
                 );
                 let ny = (self.pointer_location.y + delta.y).clamp(
-                    output_geo.y as f64,
-                    (output_geo.y + output_geo.h - 1).max(output_geo.y) as f64,
+                    bounds.y as f64,
+                    (bounds.y + bounds.h - 1).max(bounds.y) as f64,
                 );
                 let pos: smithay::utils::Point<f64, smithay::utils::Logical> = (nx, ny).into();
                 self.pointer_location = pos;
+                if let Some(idx) = self.output_at(pos)
+                    && let Some(entry) = self.outputs.get(idx)
+                {
+                    self.active_output = entry.id;
+                }
                 let serial = SERIAL_COUNTER.next_serial();
                 let under = self.pointer_focus_under(pos);
                 let Some(pointer) = self.seat.get_pointer() else {
@@ -281,10 +304,17 @@ impl AquaWM {
                 pointer.frame(self);
             }
             InputEvent::TouchDown { event } => {
-                let Some(output_geo) = self.space.output_geometry(&self.output) else {
+                let Some(bounds) = self.desktop_bounds() else {
                     return;
                 };
-                let pos = event.position_transformed(output_geo.size) + output_geo.loc.to_f64();
+                let size = smithay::utils::Size::<i32, smithay::utils::Logical>::from((
+                    bounds.w, bounds.h,
+                ));
+                let pos = event.position_transformed(size)
+                    + smithay::utils::Point::<f64, smithay::utils::Logical>::from((
+                        bounds.x as f64,
+                        bounds.y as f64,
+                    ));
                 self.pointer_location = pos;
                 let focus = self.pointer_focus_under(pos);
                 if let Some((focus_target, _)) = &focus {
@@ -325,10 +355,17 @@ impl AquaWM {
                 touch.frame(self);
             }
             InputEvent::TouchMotion { event } => {
-                let Some(output_geo) = self.space.output_geometry(&self.output) else {
+                let Some(bounds) = self.desktop_bounds() else {
                     return;
                 };
-                let pos = event.position_transformed(output_geo.size) + output_geo.loc.to_f64();
+                let size = smithay::utils::Size::<i32, smithay::utils::Logical>::from((
+                    bounds.w, bounds.h,
+                ));
+                let pos = event.position_transformed(size)
+                    + smithay::utils::Point::<f64, smithay::utils::Logical>::from((
+                        bounds.x as f64,
+                        bounds.y as f64,
+                    ));
                 let focus = self.pointer_focus_under(pos);
                 let Some(touch) = self.seat.get_touch() else {
                     return;
@@ -374,10 +411,17 @@ impl AquaWM {
                 let Some(tool) = self.tablet_tool(&event) else {
                     return;
                 };
-                let Some(output_geo) = self.space.output_geometry(&self.output) else {
+                let Some(bounds) = self.desktop_bounds() else {
                     return;
                 };
-                let pos = event.position_transformed(output_geo.size) + output_geo.loc.to_f64();
+                let size = smithay::utils::Size::<i32, smithay::utils::Logical>::from((
+                    bounds.w, bounds.h,
+                ));
+                let pos = event.position_transformed(size)
+                    + smithay::utils::Point::<f64, smithay::utils::Logical>::from((
+                        bounds.x as f64,
+                        bounds.y as f64,
+                    ));
                 let time = event.time_msec();
                 match event.state() {
                     ProximityState::In => {
@@ -400,10 +444,17 @@ impl AquaWM {
                 let Some(tool) = self.tablet_tool(&event) else {
                     return;
                 };
-                let Some(output_geo) = self.space.output_geometry(&self.output) else {
+                let Some(bounds) = self.desktop_bounds() else {
                     return;
                 };
-                let pos = event.position_transformed(output_geo.size) + output_geo.loc.to_f64();
+                let size = smithay::utils::Size::<i32, smithay::utils::Logical>::from((
+                    bounds.w, bounds.h,
+                ));
+                let pos = event.position_transformed(size)
+                    + smithay::utils::Point::<f64, smithay::utils::Logical>::from((
+                        bounds.x as f64,
+                        bounds.y as f64,
+                    ));
                 self.pointer_location = pos;
                 if event.pressure_has_changed() {
                     tool.pressure(event.pressure());

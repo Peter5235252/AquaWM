@@ -318,11 +318,11 @@ impl WlrLayerShellHandler for AquaWM {
     fn new_layer_surface(
         &mut self,
         surface: WlrLayerSurface,
-        _output: Option<WlOutput>,
+        output: Option<WlOutput>,
         layer: WlrLayer,
         namespace: String,
     ) {
-        self.add_layer_surface(surface, layer, namespace);
+        self.add_layer_surface(surface, output, layer, namespace);
     }
 
     fn layer_destroyed(&mut self, surface: WlrLayerSurface) {
@@ -340,7 +340,11 @@ impl ForeignToplevelListHandler for AquaWM {
 
 impl FractionalScaleHandler for AquaWM {
     fn new_fractional_scale(&mut self, surface: WlSurface) {
-        let scale = self.output.current_scale().fractional_scale().max(0.5);
+        let scale = self
+            .active_output_ref()
+            .map(|output| output.current_scale().fractional_scale())
+            .unwrap_or(1.0)
+            .max(0.5);
         with_states(&surface, |states| {
             with_fractional_scale(states, |fs| {
                 fs.set_preferred_scale(scale);
@@ -421,7 +425,7 @@ impl XdgActivationHandler for AquaWM {
         };
         let id = self.views[idx].id;
         let ws = self.views[idx].workspace;
-        if ws != self.active_workspace {
+        if ws != self.active_workspace() {
             let _ = self.switch_workspace(ws);
         }
         self.focus_view(Some(id));
@@ -472,9 +476,10 @@ impl SessionLockHandler for AquaWM {
             return;
         }
         self.lock_surfaces.retain(|(s, _)| s.alive());
-        let size = self
-            .output
-            .current_mode()
+        let target_output = smithay::output::Output::from_resource(&output);
+        let size = target_output
+            .or_else(|| self.active_output_ref().cloned())
+            .and_then(|output| output.current_mode())
             .map(|mode| mode.size)
             .unwrap_or((1280, 800).into());
         surface.with_pending_state(|state| {
@@ -735,7 +740,16 @@ impl AquaWM {
         else {
             return;
         };
-        let Some(output_geo) = self.space.output_geometry(&self.output) else {
+        let output_id = self
+            .views
+            .iter()
+            .find(|v| v.window == window)
+            .map(|v| v.output)
+            .unwrap_or_else(|| self.active_output_id());
+        let Some(output_geo) = self
+            .output_entry(output_id)
+            .and_then(|entry| self.space.output_geometry(&entry.output))
+        else {
             return;
         };
         let window_geo = self.space.element_geometry(&window).unwrap_or_default();

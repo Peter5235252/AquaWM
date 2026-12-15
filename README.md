@@ -86,6 +86,8 @@ per-window **Dual Kawase backdrop blur** behind transparent windows.
   - rendering pipeline: cover-fit wallpaper, background/bottom/top/overlay
     layer-shell surfaces (including popups), rounded-corner windows (offscreen
     texture + signed-distance shader, cached/reused per-window textures),
+    cached per-window blurred backdrops (invalidated by a scene revision so
+    idle redraws skip offscreen window/blur work),
     animated focus-border colors, soft rounded drop shadows (floating only or
     `all_windows`), configurable window and inactive opacity, and **Dual
     Kawase backdrop blur** with progressive half-resolution
@@ -100,15 +102,17 @@ per-window **Dual Kawase backdrop blur** behind transparent windows.
     close fade from the last rendered frame, direction-aware workspace-switch
     slide/fade with previous-workspace frame ghosts, and focus-border color
     transitions; curves `linear`, `ease-out`, `ease-in-out` and `spring`;
-  - outputs and lifecycle: DRM modes from `config.outputs` (exact connector
-    name then wildcard, omitted fields default to the monitor's native mode:
-    highest supported resolution and progressive highest refresh rate; unknown
-    modes fall back to native), per-output scale factor (`outputs[].scale`,
-    0.5..=4.0 including fractional values) with layout in logical coordinates
-    and physical-pixel render targets/offscreen effects, window textures,
-    cursors and screen capture, fractional-scale propagation to clients, VRR
-    toggling (`vrr = 1` always, `2` fullscreen-only), session pause/activate
-    handling, and clean SIGINT/SIGTERM shutdown with socket cleanup.
+  - outputs and lifecycle: multi-output support over multiple connectors on
+    the active DRM device, with outputs laid out left-to-right in desktop
+    space, per-output active workspaces and workspace layouts, independent
+    tiling/floating/maximized/fullscreen arrangement, per-output scale,
+    layer-shell maps, presentation feedback, capture, VRR (`vrr = 1` always,
+    `2` fullscreen-only) and gamma; connector add/remove hotplug is handled via
+    udev change events; DRM modes come from `config.outputs` (exact connector
+    name then wildcard; omitted fields default to native mode: highest
+    resolution and progressive highest refresh; unknown modes fall back to
+    native); fractional scale propagation, session pause/activate handling,
+    and clean SIGINT/SIGTERM shutdown with socket cleanup.
 - `examples/` — config programs in Python (`config.py`) and POSIX shell
   (`config.sh`), a raw JSON snapshot (`config.json`), and a Rust example in
   `crates/aquawm-proto/examples/rust_config.rs`.
@@ -181,10 +185,16 @@ over newline-delimited JSON, or delegates transport to `aquawm-ctl apply -`.
   `focus_changed`, `workspace_changed`, `layout_changed`, `xwayland_ready`,
   `output_added`, `output_removed`, `config_applied`, `config_error`,
   `reload_requested`, `binding_pressed`, `shutdown`.
-- State snapshots include `outputs`, per-window details (`id`, `app_id`,
-  `title`, `class`, `xwayland`, `workspace`, `floating`, `fullscreen`,
-  `maximized`, `sticky`, `focused`, geometry), active workspace/layout,
-  focused window, and `x11_display` once XWayland is ready.
+- State snapshots include `outputs` (each with `name`, mode size,
+  `refresh_mhz`, `vrr`, `active_workspace`, and `focused`), per-window details
+  (`id`, `output` name, `app_id`, `title`, `class`, `xwayland`, `workspace`,
+  `floating`, `fullscreen`, `maximized`, `sticky`, `focused`, geometry),
+  active workspace/layout of the focused output, focused window, and
+  `x11_display` once XWayland is ready.
+- Workspaces are per-output: switching workspaces, layout changes and
+  workspace keybindings act on the active output (the output under the
+  pointer, or the output containing the focused window). Moving a floating
+  window across outputs transfers it to that output.
 
 ### Snapshot schema and defaults
 
@@ -208,6 +218,7 @@ use the defaults below.
 | `terminal` | `"kitty"` | Used by `spawn-terminal`; falls back through available terminals. |
 | `vrr` | `0` | `0` off, `1` always, `2` fullscreen-only. |
 | `keyboard` | `{layout:"", variant:"", options:""}` | xkb layout/variant/options. |
+| `input` | see input polish below | Keyboard repeat and libinput pointer/touchpad settings. |
 | `outputs` | `[]` | Entries accept `name` (empty=wildcard), `width`, `height`, `refresh` (Hz), `scale`; zero width/height/refresh selects the native highest resolution/refresh mode. |
 | `bindings` (alias `keys`) | built-in list | Omitted uses defaults; `[]` disables all bindings. |
 | `rules` | `[]` | Top-to-bottom match rules; later matches win. |
@@ -266,6 +277,40 @@ Window rules accept `floating`, `workspace`, `fullscreen`, `maximized`,
   }
 }
 ```
+
+### Input polish
+
+`input` controls keyboard repeat and libinput devices (touchpads, mice,
+tablets) on the hardware backend. Defaults:
+
+```json
+{
+  "input": {
+    "keyboard_repeat_delay": 600,
+    "keyboard_repeat_rate": 25,
+    "tap_to_click": true,
+    "tap_drag": true,
+    "natural_scroll": false,
+    "disable_while_typing": true,
+    "left_handed": false,
+    "middle_emulation": true,
+    "pointer_acceleration": "adaptive",
+    "pointer_speed": 0.0,
+    "scroll_method": "two-finger"
+  }
+}
+```
+
+- `keyboard_repeat_delay` clamps `100..=2000` ms and `keyboard_repeat_rate`
+  clamps `1..=100` Hz; changes apply live to Wayland keyboard repeat.
+- `pointer_acceleration` is `adaptive` or `flat`; `pointer_speed` clamps
+  `-1.0..=1.0`.
+- `scroll_method` is `no-scroll`, `two-finger`, `edge`, or `on-button-down`.
+- `tap_to_click`, `tap_drag`, `natural_scroll`, `disable_while_typing`,
+  `left_handed`, and `middle_emulation` are forwarded to every libinput device
+  that supports them; unsupported settings are ignored per device. Config
+  reloads re-apply them to already connected devices and new devices get them
+  on hotplug. On winit/nested runs the keyboard repeat setting still applies.
 
 `decorations.corner_radius` clamps `0..=64`, `border_width` `0..=16`, shadow
 size `0..=64` and opacity `0.0..=1.0`. `animations.duration_ms` clamps
@@ -357,13 +402,17 @@ blurred backdrop inside transparent/translucent windows with rounded masking).
 
 ## Known gaps / parity notes
 
-- Tiling still assumes a single output (as in the original). Hardware backend
-  handles one GPU/output and does not yet hotplug outputs dynamically.
+- Multi-output is implemented for multiple connectors/CRTCs on the active DRM
+  device with horizontal layout and udev connector hotplug. Multi-GPU output
+  support (additional DRM devices with independent renderers) is not
+  implemented yet; a newly hotplugged second GPU is logged and ignored. The
+  winit nested backend exposes one virtual output.
 - Hardware udev/DRM backend has been verified in a real login-manager/TTY
-  session, but remains limited to one GPU/output at a time, ignores hotplugged
-  outputs, and falls back to the native (highest resolution/progressive
-  refresh) driver-listed mode when a configured mode is not offered by the
-  driver (it never synthesizes custom modes).
+  session, but multi-monitor connector hotplug could only be compile/unit
+  verified here because this machine currently has one connected monitor.
+  Unknown configured modes fall back to the native (highest
+  resolution/progressive refresh) driver-listed mode; custom modes are never
+  synthesized.
 - XWayland is spawned eagerly at startup (idle until an X11 client connects)
   unless `--no-xwayland` is passed; true lazy spawn on first X connection is
   not implemented.

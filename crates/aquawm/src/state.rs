@@ -39,9 +39,11 @@ use smithay::reexports::calloop::channel;
 use smithay::reexports::calloop::{EventLoop, LoopHandle, LoopSignal};
 use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
 use smithay::reexports::wayland_protocols_wlr::gamma_control::v1::server::zwlr_gamma_control_v1::ZwlrGammaControlV1;
-use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{IsAlive, Logical, Point, SERIAL_COUNTER, Size, Transform};
+use smithay::reexports::wayland_server::{DisplayHandle, Resource};
+use smithay::utils::{
+    IsAlive, Logical, Physical, Point, Rectangle, SERIAL_COUNTER, Size, Transform,
+};
 use smithay::wayland::compositor::{CompositorState, get_parent, is_sync_subsurface, with_states};
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::dmabuf::{DmabufGlobal, DmabufState};
@@ -134,10 +136,26 @@ pub struct LastFrame {
     pub y: i32,
     pub w: i32,
     pub h: i32,
+    pub revision: u64,
+}
+
+/// Cached blurred backdrop texture for a window. Invalidated by the global
+/// scene revision whenever content, geometry, stacking, wallpaper or config
+/// could have changed.
+pub struct BlurCache {
+    pub texture: GlesTexture,
+    pub src_rect: Rectangle<i32, Physical>,
+    pub window_rect: Rectangle<i32, Physical>,
+    pub radius: i32,
+    pub blur_radius: i32,
+    pub passes: i32,
+    pub scale_milli: u32,
+    pub revision: u64,
 }
 
 pub struct ClosingGhost {
     pub texture: GlesTexture,
+    pub output: u64,
     pub x: i32,
     pub y: i32,
     pub w: i32,
@@ -173,6 +191,8 @@ pub fn selection_index(target: SelectionTarget) -> usize {
 pub struct ViewEntry {
     pub id: u64,
     pub window: Window,
+    /// Stable id of the output this view belongs to.
+    pub output: u64,
     pub workspace: u8,
     pub floating: bool,
     pub fullscreen: bool,
@@ -208,7 +228,32 @@ pub struct ViewEntry {
     pub border_target: Color,
     pub border_anim: Option<BorderAnim>,
     pub last_frame: Option<LastFrame>,
+    pub blur_cache: Option<BlurCache>,
     pub foreign_toplevel: Option<ForeignToplevelHandle>,
+}
+
+pub struct OutputEntry {
+    pub id: u64,
+    pub output: Output,
+    pub active_workspace: u8,
+    pub workspace_layouts: Vec<Layout>,
+    pub vrr_active: bool,
+    /// Initial placeholder output created before the backend registers its
+    /// real outputs; udev removes it when the first DRM output appears.
+    pub is_placeholder: bool,
+}
+
+impl OutputEntry {
+    fn new(id: u64, output: Output, is_placeholder: bool) -> Self {
+        Self {
+            id,
+            output,
+            active_workspace: 0,
+            workspace_layouts: vec![Layout::Master; 9],
+            vrr_active: false,
+            is_placeholder,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -271,8 +316,13 @@ pub struct AquaWM {
     pub hardware: Option<crate::udev::HardwareBackend>,
     pub pending_command: Option<String>,
     pub redraw_queued: bool,
+    /// Monotonic scene content revision used to cache offscreen window and
+    /// blur textures across redraws.
+    pub scene_revision: u64,
     pub popups: PopupManager,
-    pub output: Output,
+    pub outputs: Vec<OutputEntry>,
+    pub active_output: u64,
+    pub next_output_id: u64,
     pub pointer_location: Point<f64, Logical>,
     pub wallpaper: WallpaperCache,
     pub warnbar: WarnBarCache,
@@ -286,8 +336,6 @@ pub struct AquaWM {
     pub config_service: Option<ServiceHandle>,
     pub compiled_bindings: Vec<CompiledBinding>,
 
-    pub active_workspace: u8,
-    pub workspace_layouts: Vec<Layout>,
     pub views: Vec<ViewEntry>,
     pub next_view_id: u64,
     pub focused: Option<u64>,
@@ -297,8 +345,6 @@ pub struct AquaWM {
     pub mru_cycle: Option<MruCycle>,
     pub cursor_status: CursorStatus,
     pub closing: Vec<ClosingGhost>,
-    /// Set by the hardware backend so state snapshots report VRR accurately.
-    pub vrr_active: bool,
     /// Which way each selection target is currently bridged (clipboard, primary).
     pub selection_owner: [SelectionOwner; 2],
     /// Active drag-and-drop icon surface, if a client drag is in progress.
@@ -324,6 +370,9 @@ pub struct AquaWM {
     pub tablet_tools: HashMap<TabletToolDescriptor, TabletToolHandle>,
     pub tablet_pad: Option<PadHandle>,
     pub tablet_pad_descriptor: Option<PadDescriptor>,
+    /// Libinput devices observed by the hardware backend, kept so live config
+    /// reloads can re-apply pointer/touchpad settings.
+    pub input_devices: Vec<smithay::reexports::input::Device>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -623,8 +672,11 @@ impl AquaWM {
             hardware: None,
             pending_command: None,
             redraw_queued: false,
+            scene_revision: 0,
             popups,
-            output,
+            outputs: vec![OutputEntry::new(1, output, true)],
+            active_output: 1,
+            next_output_id: 2,
             pointer_location: (640.0, 400.0).into(),
             wallpaper: WallpaperCache::default(),
             warnbar: WarnBarCache::default(),
@@ -636,8 +688,6 @@ impl AquaWM {
             config_path,
             config_service,
             compiled_bindings,
-            active_workspace: 0,
-            workspace_layouts: vec![Layout::Master; 9],
             views: Vec::new(),
             next_view_id: 1,
             focused: None,
@@ -645,7 +695,6 @@ impl AquaWM {
             mru_cycle: None,
             cursor_status: CursorStatus::Default,
             closing: Vec::new(),
-            vrr_active: false,
             selection_owner: [SelectionOwner::None; 2],
             dnd_icon: None,
             screencopy_state,
@@ -669,6 +718,7 @@ impl AquaWM {
             tablet_tools: HashMap::new(),
             tablet_pad: None,
             tablet_pad_descriptor: None,
+            input_devices: Vec::new(),
         })
     }
 
@@ -691,6 +741,10 @@ impl AquaWM {
             .dmabuf_state
             .create_global::<Self>(&self.display_handle, formats_vec);
         self.dmabuf_global = Some(global);
+    }
+
+    pub fn touch_scene(&mut self) {
+        self.scene_revision = self.scene_revision.wrapping_add(1);
     }
 
     pub fn start_config_program(&self, env: &[(String, String)]) -> bool {
@@ -722,18 +776,73 @@ impl AquaWM {
         }
     }
 
-    pub fn output_rect(&self) -> Option<Rect> {
+    pub fn output_index_by_id(&self, id: u64) -> Option<usize> {
+        self.outputs.iter().position(|entry| entry.id == id)
+    }
+
+    pub fn output_index_by_output(&self, output: &Output) -> Option<usize> {
+        self.outputs
+            .iter()
+            .position(|entry| &entry.output == output)
+    }
+
+    pub fn active_output_index(&self) -> usize {
+        self.output_index_by_id(self.active_output)
+            .or_else(|| (!self.outputs.is_empty()).then_some(0))
+            .unwrap_or(0)
+    }
+
+    pub fn active_output_id(&self) -> u64 {
+        self.outputs
+            .get(self.active_output_index())
+            .map(|entry| entry.id)
+            .unwrap_or(0)
+    }
+
+    pub fn active_output_entry(&self) -> Option<&OutputEntry> {
+        self.outputs.get(self.active_output_index())
+    }
+
+    pub fn active_output_entry_mut(&mut self) -> Option<&mut OutputEntry> {
+        let idx = self.active_output_index();
+        self.outputs.get_mut(idx)
+    }
+
+    pub fn output_entry(&self, id: u64) -> Option<&OutputEntry> {
+        self.outputs.iter().find(|entry| entry.id == id)
+    }
+
+    pub fn output_entry_mut(&mut self, id: u64) -> Option<&mut OutputEntry> {
+        self.outputs.iter_mut().find(|entry| entry.id == id)
+    }
+
+    pub fn active_workspace(&self) -> u8 {
+        self.active_output_entry()
+            .map(|entry| entry.active_workspace)
+            .unwrap_or(0)
+    }
+
+    pub fn active_layout(&self) -> Layout {
+        let ws = self.active_workspace() as usize;
+        self.active_output_entry()
+            .and_then(|entry| entry.workspace_layouts.get(ws).copied())
+            .unwrap_or(self.config.layout)
+    }
+
+    pub fn output_rect_for(&self, idx: usize) -> Option<Rect> {
+        let entry = self.outputs.get(idx)?;
         self.space
-            .output_geometry(&self.output)
+            .output_geometry(&entry.output)
             .map(|geo| Rect::new(geo.loc.x, geo.loc.y, geo.size.w, geo.size.h))
     }
 
-    /// Usable area: output minus layer-shell exclusive zones and, while on
-    /// built-in defaults, the fallback warning strip.
-    pub fn usable_area(&self) -> Option<Rect> {
-        let full = self.output_rect()?;
+    /// Usable area for an output: output minus layer-shell exclusive zones and,
+    /// while on built-in defaults, the fallback warning strip.
+    pub fn usable_area_for(&self, idx: usize) -> Option<Rect> {
+        let entry = self.outputs.get(idx)?;
+        let full = self.output_rect_for(idx)?;
         let zone = {
-            let map = layer_map_for_output(&self.output);
+            let map = layer_map_for_output(&entry.output);
             map.non_exclusive_zone()
         };
         let mut area = Rect::new(
@@ -749,23 +858,135 @@ impl AquaWM {
         Some(area)
     }
 
+    pub fn output_rect(&self) -> Option<Rect> {
+        self.output_rect_for(self.active_output_index())
+    }
+
+    pub fn usable_area(&self) -> Option<Rect> {
+        self.usable_area_for(self.active_output_index())
+    }
+
+    pub fn desktop_bounds(&self) -> Option<Rect> {
+        let mut iter = (0..self.outputs.len()).filter_map(|idx| self.output_rect_for(idx));
+        let first = iter.next()?;
+        Some(iter.fold(first, |acc, r| {
+            let x0 = acc.x.min(r.x);
+            let y0 = acc.y.min(r.y);
+            let x1 = (acc.x + acc.w).max(r.x + r.w);
+            let y1 = (acc.y + acc.h).max(r.y + r.h);
+            Rect::new(x0, y0, x1 - x0, y1 - y0)
+        }))
+    }
+
+    pub fn output_at(&self, pos: Point<f64, Logical>) -> Option<usize> {
+        (0..self.outputs.len()).find(|&idx| {
+            self.output_rect_for(idx).is_some_and(|rect| {
+                pos.x >= rect.x as f64
+                    && pos.x < (rect.x + rect.w) as f64
+                    && pos.y >= rect.y as f64
+                    && pos.y < (rect.y + rect.h) as f64
+            })
+        })
+    }
+
+    pub fn output_id_for_wl(
+        &self,
+        output: &smithay::reexports::wayland_server::protocol::wl_output::WlOutput,
+    ) -> Option<u64> {
+        let out = Output::from_resource(output)?;
+        self.outputs
+            .iter()
+            .find(|entry| entry.output == out)
+            .map(|entry| entry.id)
+    }
+
+    pub fn active_output_ref(&self) -> Option<&Output> {
+        self.active_output_entry().map(|entry| &entry.output)
+    }
+
+    pub fn set_active_output(&mut self, id: u64) -> bool {
+        if self.output_index_by_id(id).is_none() || self.active_output == id {
+            return false;
+        }
+        self.active_output = id;
+        true
+    }
+
+    /// Remove placeholder outputs (used when the udev backend maps its first
+    /// real DRM output).
+    pub fn remove_placeholder_outputs(&mut self) {
+        let ids: Vec<u64> = self
+            .outputs
+            .iter()
+            .filter(|entry| entry.is_placeholder)
+            .map(|entry| entry.id)
+            .collect();
+        for id in ids {
+            self.remove_output(id);
+        }
+    }
+
+    /// Register a backend output and map it into the desktop coordinate space.
+    pub fn add_output(&mut self, output: Output, position: (i32, i32)) -> u64 {
+        self.space.map_output(&output, position);
+        output.change_current_state(None, None, None, Some(position.into()));
+        let id = self.next_output_id;
+        self.next_output_id = self.next_output_id.saturating_add(1);
+        let mut entry = OutputEntry::new(id, output, false);
+        entry.workspace_layouts = vec![self.config.layout; 9];
+        self.outputs.push(entry);
+        if self.outputs.len() == 1 || self.output_index_by_id(self.active_output).is_none() {
+            self.active_output = id;
+        }
+        for view in &mut self.views {
+            if view.output == 0 {
+                view.output = id;
+            }
+        }
+        self.touch_scene();
+        id
+    }
+
+    /// Unmap and remove an output (hot-unplug). Views assigned to it are moved
+    /// to the first remaining output so they remain manageable.
+    pub fn remove_output(&mut self, id: u64) -> Option<Output> {
+        let idx = self.output_index_by_id(id)?;
+        let entry = self.outputs.remove(idx);
+        self.space.unmap_output(&entry.output);
+        let fallback = self.outputs.first().map(|entry| entry.id).unwrap_or(0);
+        if self.active_output == id {
+            self.active_output = fallback;
+        }
+        for view in &mut self.views {
+            if view.output == id {
+                view.output = fallback;
+            }
+        }
+        self.touch_scene();
+        Some(entry.output)
+    }
+
     /// Push the currently configured output scale to fractional-scale clients
     /// on every known toplevel/layer surface.
     pub fn update_surface_scales(&mut self) {
-        let scale = self.output.current_scale().fractional_scale();
-        let mut surfaces: Vec<WlSurface> = Vec::new();
+        let mut surfaces: Vec<(WlSurface, f64)> = Vec::new();
         for view in &self.views {
             if let Some(surface) = view.window.wl_surface() {
-                surfaces.push(surface.into_owned());
+                let scale = self
+                    .output_entry(view.output)
+                    .map(|entry| entry.output.current_scale().fractional_scale())
+                    .unwrap_or(1.0);
+                surfaces.push((surface.into_owned(), scale));
             }
         }
-        {
-            let map = layer_map_for_output(&self.output);
+        for entry in &self.outputs {
+            let scale = entry.output.current_scale().fractional_scale();
+            let map = layer_map_for_output(&entry.output);
             for layer in map.layers() {
-                surfaces.push(layer.wl_surface().clone());
+                surfaces.push((layer.wl_surface().clone(), scale));
             }
         }
-        for surface in surfaces {
+        for (surface, scale) in surfaces {
             if !surface.alive() {
                 continue;
             }
@@ -775,23 +996,37 @@ impl AquaWM {
         }
     }
 
-    /// Apply the configured scale for the output. Returns true if it changed.
-    pub fn sync_output_scale(&mut self) -> bool {
-        let name = self.output.name();
+    /// Apply the configured scale for one output. Returns true if it changed.
+    pub fn sync_output_scale_at(&mut self, idx: usize) -> bool {
+        let Some(entry) = self.outputs.get(idx) else {
+            return false;
+        };
+        let name = entry.output.name();
         let desired = self.config.output_scale(&name) as f64;
-        let current = self.output.current_scale().fractional_scale();
+        let current = entry.output.current_scale().fractional_scale();
         if (current - desired).abs() < 1e-4 {
-            self.update_surface_scales();
             return false;
         }
-        self.output
+        entry
+            .output
             .change_current_state(None, None, Some(Scale::Fractional(desired)), None);
-        debug!(current, desired, rect = ?self.output_rect(), "output scale changed");
-        layer_map_for_output(&self.output).arrange();
-        self.update_surface_scales();
+        debug!(output = name, current, desired, rect = ?self.output_rect_for(idx), "output scale changed");
+        layer_map_for_output(&entry.output).arrange();
         self.warnbar.key = None;
-        self.arrange();
         true
+    }
+
+    pub fn sync_all_output_scales(&mut self) {
+        let mut changed = false;
+        for idx in 0..self.outputs.len() {
+            changed |= self.sync_output_scale_at(idx);
+        }
+        if changed {
+            self.update_surface_scales();
+            self.arrange();
+        } else {
+            self.update_surface_scales();
+        }
     }
 
     pub fn warn_bar_active(&self) -> bool {
@@ -805,6 +1040,7 @@ impl AquaWM {
             return;
         }
         self.wallpaper.tried_path = path_str.clone();
+        self.touch_scene();
         match decode_image(&path) {
             Ok(img) => {
                 let buffer = MemoryRenderBuffer::from_slice(
@@ -993,12 +1229,18 @@ impl AquaWM {
         let count = self.workspaces().max(1);
         let forward = (new + count - prev) % count;
         let direction: i32 = if forward <= count / 2 { 1 } else { -1 };
-        let active = self.active_workspace;
+        let active = self.active_workspace();
+        let output_id = self.active_output_id();
         let radius = self.config.decorations.corner_radius.max(0);
         let inactive_opacity = self.config.effects.inactive_opacity.clamp(0.1, 1.0);
         let mut ghosts: Vec<ClosingGhost> = Vec::new();
         for v in &mut self.views {
-            if v.workspace != prev || v.sticky || v.fullscreen || !v.window.alive() {
+            if v.output != output_id
+                || v.workspace != prev
+                || v.sticky
+                || v.fullscreen
+                || !v.window.alive()
+            {
                 continue;
             }
             let Some(frame) = v.last_frame.take() else {
@@ -1013,6 +1255,7 @@ impl AquaWM {
                 (v.opacity * dim * v.rule_opacity.unwrap_or(1.0) * 0.65).clamp(0.0, 1.0);
             ghosts.push(ClosingGhost {
                 texture: frame.texture,
+                output: v.output,
                 x: frame.x,
                 y: frame.y,
                 w: frame.w,
@@ -1027,7 +1270,10 @@ impl AquaWM {
         self.closing.extend(ghosts);
         let mut updates = Vec::new();
         for idx in 0..self.views.len() {
-            if self.views[idx].workspace != active || !self.views[idx].window.alive() {
+            if self.views[idx].output != output_id
+                || self.views[idx].workspace != active
+                || !self.views[idx].window.alive()
+            {
                 continue;
             }
             let v = &mut self.views[idx];
@@ -1062,6 +1308,13 @@ impl AquaWM {
     /// Advance window position, opacity, border and close animations; called
     /// once per frame.
     pub fn tick_animations(&mut self) {
+        let animating = !self.closing.is_empty()
+            || self.views.iter().any(|v| {
+                v.anim.is_some() || v.fade.is_some() || v.border_anim.is_some() || v.opacity < 0.999
+            });
+        if animating {
+            self.touch_scene();
+        }
         let now = Instant::now();
         let curve = self.config.animations.curve;
         let mut position_updates = Vec::new();
@@ -1186,13 +1439,15 @@ impl AquaWM {
         if !anim.enabled || !anim.window_close || anim.duration_ms <= 0 {
             return;
         }
-        let active = self.active_workspace;
+        let visible_on_output = {
+            let view = &self.views[idx];
+            self.output_entry(view.output)
+                .map(|entry| view.sticky || view.workspace == entry.active_workspace)
+                .unwrap_or(false)
+        };
+        let output_id = self.views[idx].output;
         let view = &mut self.views[idx];
-        if (view.workspace != active && !view.sticky)
-            || view.fullscreen
-            || !view.mapped_in_space
-            || view.opacity <= 0.01
-        {
+        if !visible_on_output || view.fullscreen || !view.mapped_in_space || view.opacity <= 0.01 {
             return;
         }
         let Some(frame) = view.last_frame.take() else {
@@ -1201,6 +1456,7 @@ impl AquaWM {
         let radius = self.config.decorations.corner_radius.max(0);
         self.closing.push(ClosingGhost {
             texture: frame.texture,
+            output: output_id,
             x: frame.x,
             y: frame.y,
             w: frame.w,
@@ -1215,7 +1471,8 @@ impl AquaWM {
 
     /// Topmost exclusive-keyboard layer surface on the overlay/top layers.
     pub fn exclusive_layer_surface(&self) -> Option<WlSurface> {
-        let map = layer_map_for_output(&self.output);
+        let entry = self.active_output_entry()?;
+        let map = layer_map_for_output(&entry.output);
         for layer in [Layer::Overlay, Layer::Top] {
             if let Some(layer) = map.layers_on(layer).rev().find(|layer| {
                 layer.can_receive_keyboard_focus()
@@ -1261,25 +1518,27 @@ impl AquaWM {
         }
     }
 
-    pub fn active_layout(&self) -> Layout {
-        self.workspace_layouts
-            .get(self.active_workspace as usize)
-            .copied()
-            .unwrap_or(self.config.layout)
+    pub fn is_view_on_output(&self, output_id: u64, view: &ViewEntry) -> bool {
+        let Some(entry) = self.output_entry(output_id) else {
+            return false;
+        };
+        view.output == output_id && (view.sticky || view.workspace == entry.active_workspace)
     }
 
     pub fn is_view_on_active(&self, view: &ViewEntry) -> bool {
-        view.workspace == self.active_workspace || view.sticky
+        self.is_view_on_output(self.active_output_id(), view)
+    }
+
+    pub fn is_view_visible_on_its_output(&self, view: &ViewEntry) -> bool {
+        self.output_entry(view.output)
+            .map(|entry| view.sticky || view.workspace == entry.active_workspace)
+            .unwrap_or(false)
     }
 
     /// Tile active-workspace views, position floating/maximized views, and sync
-    /// Space membership with workspace visibility.
+    /// Space membership with workspace visibility, independently per output.
     pub fn arrange(&mut self) {
-        let Some(area) = self.usable_area() else {
-            return;
-        };
-        let full_output = self.output_rect().unwrap_or(area);
-        let active = self.active_workspace;
+        self.touch_scene();
         self.views.retain(|v| v.window.alive());
         if let Some(focused) = self.focused
             && self.view_index_by_id(focused).is_none()
@@ -1294,12 +1553,19 @@ impl AquaWM {
             .collect();
         self.focus_history.retain(|id| alive_ids.contains(id));
 
-        // Hide views that are not on the active workspace (sticky views stay).
+        // Hide views that are not on their output's active workspace. Sticky
+        // views stay visible on their own output.
         let hidden: Vec<usize> = self
             .views
             .iter()
             .enumerate()
-            .filter(|(_, v)| (v.workspace != active && !v.sticky) || !v.window.alive())
+            .filter(|(_, v)| {
+                let visible = self
+                    .output_entry(v.output)
+                    .map(|entry| v.sticky || v.workspace == entry.active_workspace)
+                    .unwrap_or(false);
+                !visible || !v.window.alive()
+            })
             .map(|(i, _)| i)
             .collect();
         for idx in hidden {
@@ -1325,124 +1591,136 @@ impl AquaWM {
         }
 
         let gaps = self.config.gaps.max(0);
-        // Layout on a half-gap inset area and inset every tile so the outer
-        // and inner gaps are exactly `gaps` for both even and odd values.
         let half_gap = gaps / 2;
-        let work = Rect::new(
-            area.x + half_gap,
-            area.y + half_gap,
-            area.w - 2 * half_gap,
-            area.h - 2 * half_gap,
-        );
-        if work.w > 0 && work.h > 0 {
-            let tiled: Vec<usize> = self
+        let output_ids: Vec<u64> = self.outputs.iter().map(|entry| entry.id).collect();
+        for (oi, out_id) in output_ids.iter().copied().enumerate() {
+            let Some(area) = self.usable_area_for(oi) else {
+                continue;
+            };
+            let full_output = self.output_rect_for(oi).unwrap_or(area);
+            let layout = self
+                .output_entry(out_id)
+                .and_then(|entry| {
+                    entry
+                        .workspace_layouts
+                        .get(entry.active_workspace as usize)
+                        .copied()
+                })
+                .unwrap_or(self.config.layout);
+            // Layout on a half-gap inset area and inset every tile so the outer
+            // and inner gaps are exactly `gaps` for both even and odd values.
+            let work = Rect::new(
+                area.x + half_gap,
+                area.y + half_gap,
+                area.w - 2 * half_gap,
+                area.h - 2 * half_gap,
+            );
+            if work.w > 0 && work.h > 0 {
+                let tiled: Vec<usize> = self
+                    .views
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, v)| {
+                        self.is_view_on_output(out_id, v)
+                            && !v.floating
+                            && !v.fullscreen
+                            && !v.maximized
+                            && !v.unmanaged
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                let count = tiled.len() as i32;
+                let boxes = match layout {
+                    Layout::Dwindle => tiling::dwindle(count, work, self.config.split_ratio),
+                    Layout::Grid => tiling::grid(count, work),
+                    Layout::Monocle => tiling::monocle(count, work),
+                    Layout::Master => {
+                        tiling::master_stack(count, work, self.config.nmaster, self.config.mfact)
+                    }
+                };
+                for (idx, b) in tiled.iter().copied().zip(boxes) {
+                    let tile = tiling::apply_tile_gaps(b, work, gaps);
+                    self.set_view_geometry(idx, tile.x, tile.y, tile.w, tile.h);
+                    self.configure_view(idx, tile.w, tile.h);
+                    self.place_view(idx);
+                }
+            }
+
+            // Floating views keep their own geometry; give new ones a default.
+            let floating: Vec<usize> = self
                 .views
                 .iter()
                 .enumerate()
                 .filter(|(_, v)| {
-                    v.window.alive()
-                        && self.is_view_on_active(v)
-                        && !v.floating
+                    self.is_view_on_output(out_id, v) && v.floating && !v.fullscreen && !v.maximized
+                })
+                .map(|(i, _)| i)
+                .collect();
+            for idx in floating {
+                if self.views[idx].w <= 0 || self.views[idx].h <= 0 {
+                    let w = 640.min(area.w.max(1));
+                    let h = 480.min(area.h.max(1));
+                    let fx = area.x + (area.w - w) / 2;
+                    let fy = area.y + (area.h - h) / 2;
+                    self.set_view_geometry(idx, fx, fy, w, h);
+                }
+                let w = self.views[idx].w;
+                let h = self.views[idx].h;
+                self.configure_view(idx, w, h);
+                self.place_view(idx);
+            }
+
+            // Maximized views fill the usable area above tiled/floating windows.
+            let maximized: Vec<usize> = self
+                .views
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| {
+                    self.is_view_on_output(out_id, v)
+                        && v.maximized
                         && !v.fullscreen
-                        && !v.maximized
                         && !v.unmanaged
                 })
                 .map(|(i, _)| i)
                 .collect();
-            let count = tiled.len() as i32;
-            let boxes = match self.active_layout() {
-                Layout::Dwindle => tiling::dwindle(count, work, self.config.split_ratio),
-                Layout::Grid => tiling::grid(count, work),
-                Layout::Monocle => tiling::monocle(count, work),
-                Layout::Master => {
-                    tiling::master_stack(count, work, self.config.nmaster, self.config.mfact)
-                }
-            };
-            for (idx, b) in tiled.iter().copied().zip(boxes) {
-                let tile = tiling::apply_tile_gaps(b, work, gaps);
-                self.set_view_geometry(idx, tile.x, tile.y, tile.w, tile.h);
-                self.configure_view(idx, tile.w, tile.h);
+            for idx in maximized {
+                self.set_view_geometry(idx, area.x, area.y, area.w, area.h);
+                self.configure_view(idx, area.w, area.h);
                 self.place_view(idx);
             }
-        }
 
-        // Floating views keep their own geometry; give new ones a default.
-        let floating: Vec<usize> = self
-            .views
-            .iter()
-            .enumerate()
-            .filter(|(_, v)| {
-                v.window.alive()
-                    && self.is_view_on_active(v)
-                    && v.floating
-                    && !v.fullscreen
-                    && !v.maximized
-            })
-            .map(|(i, _)| i)
-            .collect();
-        for idx in floating {
-            if self.views[idx].w <= 0 || self.views[idx].h <= 0 {
-                let w = 640.min(area.w.max(1));
-                let h = 480.min(area.h.max(1));
-                let fx = area.x + (area.w - w) / 2;
-                let fy = area.y + (area.h - h) / 2;
-                self.set_view_geometry(idx, fx, fy, w, h);
+            // Fullscreen view covers its whole output above layers. Other
+            // active views still get arranged underneath.
+            let fullscreen_idx = self
+                .views
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| self.is_view_on_output(out_id, v) && v.fullscreen && !v.unmanaged)
+                .max_by_key(|(idx, v)| (self.focused == Some(v.id), *idx))
+                .map(|(idx, _)| idx);
+            if let Some(idx) = fullscreen_idx {
+                self.set_view_geometry(
+                    idx,
+                    full_output.x,
+                    full_output.y,
+                    full_output.w,
+                    full_output.h,
+                );
+                self.configure_view(idx, full_output.w, full_output.h);
+                self.place_view(idx);
             }
-            let w = self.views[idx].w;
-            let h = self.views[idx].h;
-            self.configure_view(idx, w, h);
-            self.place_view(idx);
-        }
-
-        // Maximized views fill the usable area above tiled/floating windows.
-        let maximized: Vec<usize> = self
-            .views
-            .iter()
-            .enumerate()
-            .filter(|(_, v)| {
-                v.window.alive()
-                    && self.is_view_on_active(v)
-                    && v.maximized
-                    && !v.fullscreen
-                    && !v.unmanaged
-            })
-            .map(|(i, _)| i)
-            .collect();
-        for idx in maximized {
-            self.set_view_geometry(idx, area.x, area.y, area.w, area.h);
-            self.configure_view(idx, area.w, area.h);
-            self.place_view(idx);
-        }
-
-        // Fullscreen view covers the whole output above all layers. Other
-        // active views still get arranged underneath so opening a window while
-        // fullscreen never leaves stale/unmapped geometry behind it.
-        let fullscreen_idx = self
-            .views
-            .iter()
-            .enumerate()
-            .filter(|(_, v)| {
-                v.window.alive() && self.is_view_on_active(v) && v.fullscreen && !v.unmanaged
-            })
-            .max_by_key(|(idx, v)| (self.focused == Some(v.id), *idx))
-            .map(|(idx, _)| idx);
-        if let Some(idx) = fullscreen_idx {
-            self.set_view_geometry(
-                idx,
-                full_output.x,
-                full_output.y,
-                full_output.w,
-                full_output.h,
-            );
-            self.configure_view(idx, full_output.w, full_output.h);
-            self.place_view(idx);
         }
 
         // Keep focus valid if the focused view was destroyed/hidden.
         if let Some(focused) = self.focused {
             let still_visible = self
                 .view_index_by_id(focused)
-                .map(|i| self.is_view_on_active(&self.views[i]))
+                .map(|i| {
+                    let v = &self.views[i];
+                    self.output_entry(v.output)
+                        .map(|entry| v.sticky || v.workspace == entry.active_workspace)
+                        .unwrap_or(false)
+                })
                 .unwrap_or(false);
             if !still_visible {
                 self.focused = None;
@@ -1534,6 +1812,9 @@ impl AquaWM {
 
     fn set_focus_view(&mut self, id: Option<u64>, record_history: bool) {
         let changed = self.focused != id;
+        if changed {
+            self.touch_scene();
+        }
         let serial = SERIAL_COUNTER.next_serial();
         if let Some(prev) = self.focused
             && let Some(idx) = self.view_index_by_id(prev)
@@ -1548,6 +1829,10 @@ impl AquaWM {
         self.focused = id;
         let mut window_surface = None;
         if let Some(idx) = id.and_then(|v| self.view_index_by_id(v)) {
+            let output_id = self.views[idx].output;
+            if self.output_index_by_id(output_id).is_some() {
+                self.active_output = output_id;
+            }
             let window = self.views[idx].window.clone();
             window_surface = window.wl_surface().map(|surface| surface.into_owned());
             self.space.raise_element(&window, true);
@@ -1676,13 +1961,27 @@ impl AquaWM {
                 format!("workspace {ws} out of range 0..{count}"),
             ));
         }
-        if ws == self.active_workspace {
+        let Some(entry) = self.active_output_entry_mut() else {
+            return Err(RpcError::new(
+                error_codes::INTERNAL_ERROR,
+                "no active output",
+            ));
+        };
+        if ws == entry.active_workspace {
             return Ok(());
         }
-        let prev = self.active_workspace;
-        self.active_workspace = ws;
+        let prev = entry.active_workspace;
+        entry.active_workspace = ws;
         self.mru_cycle = None;
-        self.focused = None;
+        if let Some(focused) = self.focused {
+            let still_visible = self
+                .view_index_by_id(focused)
+                .map(|idx| self.is_view_on_active(&self.views[idx]))
+                .unwrap_or(false);
+            if !still_visible {
+                self.focused = None;
+            }
+        }
         self.arrange();
         self.start_workspace_switch_animation(prev, ws);
         let top = self.recent_focus_on_active();
@@ -1691,20 +1990,55 @@ impl AquaWM {
         Ok(())
     }
 
+    /// Change the active output (pointer crossing outputs or programmatic
+    /// focus). Keyboard focus moves to the top visible window on that output
+    /// when the previous focused window belonged elsewhere.
+    pub fn focus_output(&mut self, idx: usize) {
+        let Some(entry) = self.outputs.get(idx) else {
+            return;
+        };
+        let id = entry.id;
+        if self.active_output == id {
+            return;
+        }
+        self.active_output = id;
+        if let Some(focused) = self.focused {
+            let belongs = self
+                .view_index_by_id(focused)
+                .map(|i| self.views[i].output == id)
+                .unwrap_or(false);
+            if !belongs {
+                self.focused = None;
+            }
+        }
+        self.focus_exclusive_layer();
+        let top = self.recent_focus_on_active();
+        self.focus_view(top);
+        self.touch_scene();
+    }
+
     pub fn workspaces(&self) -> u8 {
         self.config.workspaces.clamp(1, 9) as u8
     }
 
     pub fn snapshot(&self) -> StateSnapshot {
-        let mode = self.output.current_mode();
-        let (width, height) = mode.map(|m| (m.size.w, m.size.h)).unwrap_or((1280, 800));
-        let outputs = vec![OutputState {
-            name: self.output.name(),
-            width,
-            height,
-            refresh_mhz: mode.map(|m| m.refresh).unwrap_or(60_000),
-            vrr: self.vrr_active,
-        }];
+        let outputs = self
+            .outputs
+            .iter()
+            .map(|entry| {
+                let mode = entry.output.current_mode();
+                let (width, height) = mode.map(|m| (m.size.w, m.size.h)).unwrap_or((1280, 800));
+                OutputState {
+                    name: entry.output.name(),
+                    width,
+                    height,
+                    refresh_mhz: mode.map(|m| m.refresh).unwrap_or(60_000),
+                    vrr: entry.vrr_active,
+                    active_workspace: entry.active_workspace,
+                    focused: entry.id == self.active_output,
+                }
+            })
+            .collect();
         let windows = self
             .views
             .iter()
@@ -1713,6 +2047,10 @@ impl AquaWM {
                 let (app_id, title, class, xwayland) = window_meta(&v.window);
                 WindowState {
                     id: v.id,
+                    output: self
+                        .output_entry(v.output)
+                        .map(|entry| entry.output.name())
+                        .unwrap_or_default(),
                     app_id,
                     title,
                     class,
@@ -1733,7 +2071,7 @@ impl AquaWM {
         StateSnapshot {
             outputs,
             windows,
-            active_workspace: self.active_workspace,
+            active_workspace: self.active_workspace(),
             workspaces: self.workspaces(),
             layout: self.active_layout(),
             focused_window: self.focused,
@@ -1749,6 +2087,10 @@ impl AquaWM {
         let (app_id, title, class, xwayland) = window_meta(&v.window);
         Some(WindowState {
             id: v.id,
+            output: self
+                .output_entry(v.output)
+                .map(|entry| entry.output.name())
+                .unwrap_or_default(),
             app_id,
             title,
             class,
@@ -1769,21 +2111,36 @@ impl AquaWM {
     /// Send `wp_presentation.feedback` presented events for surfaces that
     /// requested feedback during the last commit.
     pub fn present_presentation_feedback(&mut self) {
+        for idx in 0..self.outputs.len() {
+            self.present_presentation_feedback_for(idx);
+        }
+    }
+
+    pub fn present_presentation_feedback_for(&mut self, output_idx: usize) {
+        let Some(entry) = self.outputs.get(output_idx) else {
+            return;
+        };
+        let output = entry.output.clone();
+        let output_id = entry.id;
         let mut callbacks = Vec::new();
         let mut surfaces: Vec<WlSurface> = Vec::new();
         for view in &self.views {
-            if let Some(surface) = view.window.wl_surface() {
+            if view.output == output_id
+                && let Some(surface) = view.window.wl_surface()
+            {
                 surfaces.push(surface.into_owned());
             }
         }
         {
-            let map = layer_map_for_output(&self.output);
+            let map = layer_map_for_output(&output);
             for layer in map.layers() {
                 surfaces.push(layer.wl_surface().clone());
             }
         }
-        for (surface, _) in self.lock_surfaces.iter().map(|(s, _)| (s.wl_surface(), ())) {
-            surfaces.push(surface.clone());
+        for (surface, wl_output) in &self.lock_surfaces {
+            if wl_output.is_alive() && self.output_id_for_wl(wl_output) == Some(output_id) {
+                surfaces.push(surface.wl_surface().clone());
+            }
         }
         for surface in &surfaces {
             let mut taken = Vec::new();
@@ -1800,8 +2157,7 @@ impl AquaWM {
         self.presentation_seq = self.presentation_seq.wrapping_add(1);
         let seq = self.presentation_seq;
         let time = self.start_time.elapsed();
-        let refresh = self
-            .output
+        let refresh = output
             .current_mode()
             .filter(|mode| mode.refresh > 0)
             .map(|mode| {
@@ -1810,7 +2166,6 @@ impl AquaWM {
                 ))
             })
             .unwrap_or(Refresh::Unknown);
-        let output = self.output.clone();
         for feedback in callbacks {
             feedback.presented(
                 &output,
@@ -1857,31 +2212,41 @@ impl AquaWM {
     }
 
     pub fn apply_config(&mut self, config: Config, revision: u64) {
+        self.touch_scene();
         let rules_changed = self.config.rules != config.rules;
         let layout_changed = self.config.layout != config.layout;
         self.config = config;
-        if layout_changed {
-            self.workspace_layouts = vec![self.config.layout; 9];
+        let count = self.workspaces();
+        for entry in &mut self.outputs {
+            if layout_changed {
+                entry.workspace_layouts = vec![self.config.layout; 9];
+            }
+            if entry.active_workspace >= count {
+                entry.active_workspace = count - 1;
+            }
         }
         self.config_revision = revision;
         self.config_fallback = false;
-        let count = self.workspaces();
-        if self.active_workspace >= count {
-            self.active_workspace = count - 1;
-        }
         for view in &mut self.views {
             if view.workspace >= count {
                 view.workspace = 0;
             }
         }
         self.compiled_bindings = compile_bindings(&self.config);
-        self.sync_output_scale();
+        self.sync_all_output_scales();
         self.wallpaper.tried_path.clear();
         self.warnbar.key = None;
         if !self.config.animations.enabled || !self.config.animations.window_close {
             self.closing.clear();
         }
         self.apply_keymap();
+        if let Some(keyboard) = self.seat.get_keyboard() {
+            keyboard.change_repeat_info(
+                self.config.input.keyboard_repeat_rate,
+                self.config.input.keyboard_repeat_delay,
+            );
+        }
+        crate::udev::apply_libinput_config(&self.config.input, &mut self.input_devices);
         self.sync_all_borders(false);
         if rules_changed {
             for idx in 0..self.views.len() {
@@ -2012,8 +2377,10 @@ impl AquaWM {
             }
             Action::CycleLayout => {
                 let next = self.active_layout().next();
-                let ws = self.active_workspace as usize;
-                if let Some(slot) = self.workspace_layouts.get_mut(ws) {
+                let ws = self.active_workspace() as usize;
+                if let Some(entry) = self.active_output_entry_mut()
+                    && let Some(slot) = entry.workspace_layouts.get_mut(ws)
+                {
                     *slot = next;
                 }
                 self.arrange();
@@ -2022,8 +2389,10 @@ impl AquaWM {
                 Ok(())
             }
             Action::Layout(layout) => {
-                let ws = self.active_workspace as usize;
-                if let Some(slot) = self.workspace_layouts.get_mut(ws) {
+                let ws = self.active_workspace() as usize;
+                if let Some(entry) = self.active_output_entry_mut()
+                    && let Some(slot) = entry.workspace_layouts.get_mut(ws)
+                {
                     *slot = layout;
                 }
                 self.arrange();
@@ -2052,12 +2421,12 @@ impl AquaWM {
                 Ok(())
             }
             Action::WorkspaceNext => {
-                let next = (self.active_workspace + 1) % self.workspaces();
+                let next = (self.active_workspace() + 1) % self.workspaces();
                 self.switch_workspace(next)
             }
             Action::WorkspacePrev => {
                 let count = self.workspaces();
-                let prev = (self.active_workspace + count - 1) % count;
+                let prev = (self.active_workspace() + count - 1) % count;
                 self.switch_workspace(prev)
             }
             Action::Workspace(n) => {
@@ -2163,7 +2532,8 @@ impl AquaWM {
         self.views.push(ViewEntry {
             id,
             window,
-            workspace: self.active_workspace,
+            output: self.active_output_id(),
+            workspace: self.active_workspace(),
             floating,
             fullscreen: false,
             maximized: false,
@@ -2194,6 +2564,7 @@ impl AquaWM {
             border_target: inactive_border,
             border_anim: None,
             last_frame: None,
+            blur_cache: None,
             foreign_toplevel,
         });
         let idx = self.views.len() - 1;
@@ -2378,7 +2749,8 @@ impl AquaWM {
         self.views.push(ViewEntry {
             id,
             window,
-            workspace: self.active_workspace,
+            output: self.active_output_id(),
+            workspace: self.active_workspace(),
             floating: false,
             fullscreen: false,
             maximized: false,
@@ -2409,6 +2781,7 @@ impl AquaWM {
             border_target: inactive_border,
             border_anim: None,
             last_frame: None,
+            blur_cache: None,
             foreign_toplevel,
         });
         let idx = self.views.len() - 1;
@@ -2598,7 +2971,7 @@ impl AquaWM {
         self.store_rule_outcome(idx, new);
         self.sync_xdg_states(idx);
         let id = self.views[idx].id;
-        let moved_away = !self.is_view_on_active(&self.views[idx]);
+        let moved_away = !self.is_view_visible_on_its_output(&self.views[idx]);
         self.arrange();
         if moved_away && self.focused == Some(id) {
             self.focused = None;
@@ -2608,6 +2981,7 @@ impl AquaWM {
     }
 
     pub fn handle_surface_commit(&mut self, surface: &WlSurface) {
+        self.touch_scene();
         if self.handle_layer_commit(surface) {
             return;
         }
@@ -2700,13 +3074,17 @@ impl AquaWM {
         layers: &[Layer],
         pos: Point<f64, Logical>,
     ) -> Option<(WlSurface, Point<f64, Logical>, DesktopLayerSurface)> {
+        let output_idx = self
+            .output_at(pos)
+            .unwrap_or_else(|| self.active_output_index());
+        let entry = self.outputs.get(output_idx)?;
         let output_origin = self
             .space
-            .output_geometry(&self.output)
+            .output_geometry(&entry.output)
             .map(|geo| geo.loc.to_f64())
             .unwrap_or_default();
         let local_pos = pos - output_origin;
-        let map = layer_map_for_output(&self.output);
+        let map = layer_map_for_output(&entry.output);
         for &layer_kind in layers {
             let Some(layer) = map.layer_under(layer_kind, local_pos).cloned() else {
                 continue;
@@ -2815,6 +3193,19 @@ impl AquaWM {
         let Some(idx) = self.view_index_by_id(id) else {
             return;
         };
+        self.touch_scene();
+        let (w, h) = (self.views[idx].w.max(1), self.views[idx].h.max(1));
+        let center =
+            Point::<f64, Logical>::from((x as f64 + w as f64 * 0.5, y as f64 + h as f64 * 0.5));
+        if let Some(target_idx) = self.output_at(center)
+            && let Some(entry) = self.outputs.get(target_idx)
+            && self.views[idx].output != entry.id
+        {
+            let (target_id, target_ws) = (entry.id, entry.active_workspace);
+            self.views[idx].output = target_id;
+            self.views[idx].workspace = target_ws;
+            self.active_output = target_id;
+        }
         self.views[idx].x = x;
         self.views[idx].y = y;
         self.views[idx].render_x = x as f32;
@@ -2830,6 +3221,7 @@ impl AquaWM {
         let Some(idx) = self.view_index_by_id(id) else {
             return;
         };
+        self.touch_scene();
         self.views[idx].x = x;
         self.views[idx].y = y;
         self.views[idx].w = w;
@@ -2911,13 +3303,14 @@ impl AquaWM {
     }
 
     pub fn handle_layer_commit(&mut self, surface: &WlSurface) -> bool {
-        let layer_hit = {
-            let mut map = layer_map_for_output(&self.output);
+        let mut layer_hit = false;
+        for entry in &self.outputs {
+            let mut map = layer_map_for_output(&entry.output);
             let Some(layer) = map
                 .layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)
                 .cloned()
             else {
-                return false;
+                continue;
             };
             let initial_configure_sent = with_states(surface, |states| {
                 states
@@ -2930,8 +3323,9 @@ impl AquaWM {
             if !initial_configure_sent {
                 layer.layer_surface().send_configure();
             }
-            true
-        };
+            layer_hit = true;
+            break;
+        }
         if layer_hit {
             self.arrange();
             self.focus_exclusive_layer();
@@ -2942,10 +3336,20 @@ impl AquaWM {
     pub fn add_layer_surface(
         &mut self,
         surface: WlrLayerSurface,
+        output: Option<smithay::reexports::wayland_server::protocol::wl_output::WlOutput>,
         _layer: Layer,
         namespace: String,
     ) {
-        let mut map = layer_map_for_output(&self.output);
+        self.touch_scene();
+        let output_id = output
+            .as_ref()
+            .and_then(|output| self.output_id_for_wl(output))
+            .unwrap_or_else(|| self.active_output_id());
+        let Some(entry) = self.output_entry(output_id) else {
+            warn!("failed to map layer surface: no output available");
+            return;
+        };
+        let mut map = layer_map_for_output(&entry.output);
         if let Err(e) = map.map_layer(&DesktopLayerSurface::new(surface, namespace)) {
             warn!("failed to map layer surface: {e}");
             return;
@@ -2954,15 +3358,17 @@ impl AquaWM {
     }
 
     pub fn remove_layer_surface(&mut self, surface: &WlrLayerSurface) {
+        self.touch_scene();
         let removed_surface = surface.wl_surface().clone();
-        {
-            let mut map = layer_map_for_output(&self.output);
+        for entry in &self.outputs {
+            let mut map = layer_map_for_output(&entry.output);
             let found = map
                 .layers()
                 .find(|layer| layer.layer_surface() == surface)
                 .cloned();
             if let Some(layer) = found {
                 map.unmap_layer(&layer);
+                break;
             }
         }
         self.arrange();
