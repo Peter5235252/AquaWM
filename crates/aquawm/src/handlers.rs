@@ -1,6 +1,6 @@
 //! Smithay handler trait implementations and client state.
 
-use crate::state::AquaWM;
+use crate::state::{AquaWM, SelectionOwner, selection_index};
 use smithay::backend::renderer::utils::on_commit_buffer_handler;
 use smithay::desktop::{PopupKind, find_popup_root_surface, get_popup_toplevel_coords};
 use smithay::input::{Seat, SeatHandler, SeatState};
@@ -17,20 +17,22 @@ use smithay::utils::{Logical, Point, Serial};
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{CompositorClientState, CompositorHandler, CompositorState};
 use smithay::wayland::output::OutputHandler;
-use smithay::wayland::selection::SelectionHandler;
 use smithay::wayland::selection::data_device::{
     ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
-    set_data_device_focus,
+    clear_data_device_selection, request_data_device_client_selection, set_data_device_focus,
+    set_data_device_selection,
 };
 use smithay::wayland::selection::ext_data_control::{
     DataControlHandler as ExtDataControlHandler, DataControlState as ExtDataControlState,
 };
 use smithay::wayland::selection::primary_selection::{
-    PrimarySelectionHandler, PrimarySelectionState,
+    PrimarySelectionHandler, PrimarySelectionState, clear_primary_selection,
+    request_primary_client_selection, set_primary_selection,
 };
 use smithay::wayland::selection::wlr_data_control::{
     DataControlHandler as WlrDataControlHandler, DataControlState as WlrDataControlState,
 };
+use smithay::wayland::selection::{SelectionHandler, SelectionSource, SelectionTarget};
 use smithay::wayland::shell::wlr_layer::{
     Layer as WlrLayer, LayerSurface as WlrLayerSurface, WlrLayerShellHandler, WlrLayerShellState,
 };
@@ -40,9 +42,12 @@ use smithay::wayland::shell::xdg::{
 use smithay::wayland::shm::{ShmHandler, ShmState};
 use smithay::wayland::socket::ListeningSocketSource;
 use smithay::wayland::xwayland_shell::{XWaylandShellHandler, XWaylandShellState};
-use smithay::xwayland::xwm::{Reorder, ResizeEdge as XwmResizeEdge, X11Window, XwmId};
+use smithay::xwayland::xwm::{
+    Reorder, ResizeEdge as XwmResizeEdge, WmWindowProperty, X11Window, XwmId,
+};
 use smithay::xwayland::{X11Surface, X11Wm, XwmHandler};
-use tracing::error;
+use std::os::unix::io::OwnedFd;
+use tracing::{debug, error, warn};
 
 #[derive(Default)]
 pub struct ClientState {
@@ -110,7 +115,70 @@ impl SeatHandler for AquaWM {
 }
 
 impl SelectionHandler for AquaWM {
-    type SelectionUserData = ();
+    type SelectionUserData = SelectionTarget;
+
+    fn new_selection(
+        &mut self,
+        ty: SelectionTarget,
+        source: Option<SelectionSource>,
+        _seat: Seat<Self>,
+    ) {
+        let idx = selection_index(ty);
+        debug!(
+            ?ty,
+            has_source = source.is_some(),
+            "wayland selection changed"
+        );
+        match source {
+            Some(source) => {
+                let mime_types = source.mime_types();
+                self.selection_owner[idx] = SelectionOwner::Wayland;
+                if let Some(xwm) = self.xwm.as_mut() {
+                    if let Err(e) = xwm.new_selection(ty, Some(mime_types)) {
+                        warn!("failed to advertise Wayland selection to X11: {e}");
+                    }
+                    // `X11Wm::new_selection` queues SetSelectionOwner without
+                    // flushing; a tiny synchronous query flushes it immediately
+                    // so X11 clients see the new owner without waiting for an
+                    // unrelated X event.
+                    let _ = xwm.get_randr_primary_output();
+                } else {
+                    self.selection_owner[idx] = SelectionOwner::None;
+                }
+            }
+            None => {
+                // Only clear the X11 proxy if this target was actually sourced
+                // from a Wayland client; a dying old source must not clobber
+                // an X11-owned selection.
+                if self.selection_owner[idx] == SelectionOwner::Wayland {
+                    self.selection_owner[idx] = SelectionOwner::None;
+                    if let Some(xwm) = self.xwm.as_mut() {
+                        if let Err(e) = xwm.new_selection(ty, None) {
+                            debug!("failed to clear X11 selection proxy: {e}");
+                        }
+                        let _ = xwm.get_randr_primary_output();
+                    }
+                }
+            }
+        }
+    }
+
+    fn send_selection(
+        &mut self,
+        _ty: SelectionTarget,
+        mime_type: String,
+        fd: OwnedFd,
+        _seat: Seat<Self>,
+        user_data: &Self::SelectionUserData,
+    ) {
+        debug!(?user_data, %mime_type, "wayland client requested X11 selection");
+        if let Some(xwm) = self.xwm.as_mut() {
+            if let Err(e) = xwm.send_selection(*user_data, mime_type, fd, self.loop_handle.clone())
+            {
+                debug!("failed to read X11 selection for Wayland client: {e}");
+            }
+        }
+    }
 }
 
 impl DataDeviceHandler for AquaWM {
@@ -429,6 +497,70 @@ impl XwmHandler for AquaWM {
                 geometry.size.h,
             ),
         );
+    }
+
+    fn property_notify(&mut self, _xwm: XwmId, window: X11Surface, property: WmWindowProperty) {
+        match property {
+            WmWindowProperty::Title => self.notify_x11_changed(&window, true),
+            WmWindowProperty::Class => self.notify_x11_changed(&window, false),
+            _ => {}
+        }
+    }
+
+    fn allow_selection_access(&mut self, _xwm: XwmId, selection: SelectionTarget) -> bool {
+        let owner = self.selection_owner[selection_index(selection)];
+        debug!(?selection, ?owner, "X11 client requested selection");
+        owner == SelectionOwner::Wayland
+    }
+
+    fn send_selection(
+        &mut self,
+        _xwm: XwmId,
+        selection: SelectionTarget,
+        mime_type: String,
+        fd: OwnedFd,
+    ) {
+        let result: Result<(), String> = match selection {
+            SelectionTarget::Clipboard => {
+                request_data_device_client_selection(&self.seat, mime_type.clone(), fd)
+                    .map_err(|e| e.to_string())
+            }
+            SelectionTarget::Primary => {
+                request_primary_client_selection(&self.seat, mime_type.clone(), fd)
+                    .map_err(|e| e.to_string())
+            }
+        };
+        match result {
+            Ok(()) => debug!(?selection, %mime_type, "forwarded Wayland selection to X11"),
+            Err(e) => debug!("Wayland selection unavailable for X11 client: {e}"),
+        }
+    }
+
+    fn new_selection(&mut self, _xwm: XwmId, selection: SelectionTarget, mime_types: Vec<String>) {
+        debug!(?selection, ?mime_types, "X11 selection changed");
+        self.selection_owner[selection_index(selection)] = SelectionOwner::X11;
+        match selection {
+            SelectionTarget::Clipboard => {
+                set_data_device_selection(&self.display_handle, &self.seat, mime_types, selection)
+            }
+            SelectionTarget::Primary => {
+                set_primary_selection(&self.display_handle, &self.seat, mime_types, selection)
+            }
+        }
+    }
+
+    fn cleared_selection(&mut self, _xwm: XwmId, selection: SelectionTarget) {
+        let idx = selection_index(selection);
+        if self.selection_owner[idx] != SelectionOwner::X11 {
+            return;
+        }
+        self.selection_owner[idx] = SelectionOwner::None;
+        match selection {
+            SelectionTarget::Clipboard => {
+                clear_data_device_selection(&self.display_handle, &self.seat)
+            }
+            SelectionTarget::Primary => clear_primary_selection(&self.display_handle, &self.seat),
+        }
     }
 
     fn maximize_request(&mut self, _xwm: XwmId, window: X11Surface) {

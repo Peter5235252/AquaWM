@@ -68,6 +68,7 @@ impl DemoState {
             workspaces: self.workspaces(),
             layout: self.config.layout,
             focused_window: None,
+            x11_display: None,
         }
     }
 }

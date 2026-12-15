@@ -14,11 +14,16 @@ use aquawm_egl::WaylandSource;
 use clap::Parser;
 use handlers::ClientState;
 use smithay::reexports::calloop::EventLoop;
+use smithay::reexports::calloop::channel;
 use smithay::reexports::wayland_server::{Display, DisplayHandle};
+use smithay::wayland::selection::SelectionTarget;
 use smithay::wayland::socket::ListeningSocketSource;
 use smithay::wayland::xwayland_shell::{XWaylandShellHandler, XWaylandShellState};
-use smithay::xwayland::xwm::{Reorder, ResizeEdge as XwmResizeEdge, X11Window, XwmId};
+use smithay::xwayland::xwm::{
+    Reorder, ResizeEdge as XwmResizeEdge, WmWindowProperty, X11Window, XwmId,
+};
 use smithay::xwayland::{X11Surface, X11Wm, XWayland, XWaylandEvent, XwmHandler};
+use std::os::unix::io::OwnedFd;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -26,6 +31,7 @@ use std::sync::Arc;
 pub struct CalloopData {
     pub state: state::AquaWM,
     pub hardware: Option<udev::HardwareBackend>,
+    pub pending_command: Option<String>,
 }
 
 #[derive(Parser, Debug)]
@@ -50,6 +56,9 @@ struct Cli {
     /// Command to spawn after startup (optional, for testing).
     #[arg(long)]
     command: Option<String>,
+    /// Do not start XWayland / the X11 window manager.
+    #[arg(long)]
+    no_xwayland: bool,
     /// Backend: auto, winit (nested), or udev (DRM/KMS hardware).
     #[arg(long, default_value = "auto")]
     backend: String,
@@ -64,9 +73,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .init();
     }
 
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    let want_xwayland = !cli.no_xwayland;
+    let pending_command = cli.command.take();
 
     let mut event_loop: EventLoop<CalloopData> = EventLoop::try_new()?;
+    let (signal_tx, signal_channel) = channel::channel::<i32>();
+    event_loop
+        .handle()
+        .insert_source(signal_channel, |event, _, data| {
+            if let channel::Event::Msg(signal) = event {
+                tracing::info!(signal, "received signal, shutting down");
+                data.state.notify(aquawm_proto::Event::Shutdown);
+                data.state.loop_signal.stop();
+            }
+        })?;
+    // signal-hook installs process-wide handlers without changing the signal
+    // mask, so spawned children (XWayland, config program, terminals) keep
+    // normal signal delivery and remain killable.
+    let mut signals = signal_hook::iterator::Signals::new([
+        signal_hook::consts::SIGINT,
+        signal_hook::consts::SIGTERM,
+    ])?;
+    std::thread::Builder::new()
+        .name("aquawm-signals".into())
+        .spawn(move || {
+            if let Some(signal) = signals.forever().next() {
+                let _ = signal_tx.send(signal);
+            }
+        })?;
     let display: Display<state::AquaWM> = Display::new()?;
     let display_handle: DisplayHandle = display.handle();
 
@@ -117,7 +152,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         program,
         config_path,
         config_socket,
-    );
+        want_xwayland,
+    )?;
 
     event_loop.handle().insert_source(
         WaylandSource::new(display),
@@ -136,44 +172,79 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut data = CalloopData {
         state,
         hardware: None,
+        pending_command,
     };
-    // XWayland: spawn the server (idle until an X11 client connects) and
-    // attach our X11 window manager once it is ready.
-    match XWayland::spawn(
-        &display_handle,
-        None,
-        std::iter::empty::<(String, String)>(),
-        true,
-        Stdio::null(),
-        Stdio::null(),
-        |_| (),
-    ) {
-        Ok((xwayland, client)) => {
-            let wm_loop_handle = event_loop.handle();
-            event_loop.handle().insert_source(
-                xwayland,
-                move |event, _, data: &mut CalloopData| match event {
-                    XWaylandEvent::Ready {
-                        x11_socket,
-                        display_number,
-                    } => {
-                        match X11Wm::start_wm(wm_loop_handle.clone(), x11_socket, client.clone()) {
-                            Ok(wm) => {
-                                data.state.xwm = Some(wm);
-                                data.state.x11_display = Some(display_number);
-                                tracing::info!(display_number, "XWayland ready");
+    // XWayland: spawn the server and attach our X11 window manager once it is
+    // ready. The config program is started once `DISPLAY` is known (or right
+    // away if XWayland is disabled or fails), so config programs can spawn
+    // X11 clients directly.
+    if want_xwayland {
+        match XWayland::spawn(
+            &display_handle,
+            None,
+            std::iter::empty::<(String, String)>(),
+            true,
+            Stdio::null(),
+            Stdio::null(),
+            |_| (),
+        ) {
+            Ok((xwayland, client)) => {
+                let wm_loop_handle = event_loop.handle();
+                event_loop.handle().insert_source(
+                    xwayland,
+                    move |event, _, data: &mut CalloopData| match event {
+                        XWaylandEvent::Ready {
+                            x11_socket,
+                            display_number,
+                        } => {
+                            match X11Wm::start_wm(
+                                wm_loop_handle.clone(),
+                                x11_socket,
+                                client.clone(),
+                            ) {
+                                Ok(wm) => {
+                                    data.state.xwm = Some(wm);
+                                    data.state.x11_display = Some(display_number);
+                                    tracing::info!(display_number, "XWayland ready");
+                                    data.state.notify(aquawm_proto::Event::XWaylandReady {
+                                        display: display_number,
+                                    });
+                                }
+                                Err(e) => {
+                                    tracing::error!("failed to start X11 WM: {e}");
+                                }
                             }
-                            Err(e) => tracing::error!("failed to start X11 WM: {e}"),
+                            let env = [("DISPLAY".to_string(), format!(":{display_number}"))];
+                            data.state.start_config_program(&env);
+                            if let Some(command) = data.pending_command.take() {
+                                data.state.spawn_shell(&command, Some(display_number));
+                            }
                         }
-                    }
-                    XWaylandEvent::Error => {
-                        tracing::warn!("XWayland failed to start");
-                    }
-                },
-            )?;
+                        XWaylandEvent::Error => {
+                            tracing::warn!("XWayland failed to start");
+                            data.state.start_config_program(&[]);
+                            if let Some(command) = data.pending_command.take() {
+                                data.state.spawn_shell(&command, None);
+                            }
+                        }
+                    },
+                )?;
+            }
+            Err(e) => {
+                tracing::warn!("could not spawn XWayland (X11 apps unavailable): {e}");
+                data.state.start_config_program(&[]);
+                if let Some(command) = data.pending_command.take() {
+                    data.state.spawn_shell(&command, None);
+                }
+            }
         }
-        Err(e) => tracing::warn!("could not spawn XWayland (X11 apps unavailable): {e}"),
+    } else {
+        data.state.start_config_program(&[]);
+        if let Some(command) = data.pending_command.take() {
+            data.state.spawn_shell(&command, None);
+        }
     }
+
     let use_udev = match cli.backend.as_str() {
         "udev" => true,
         "winit" => false,
@@ -192,13 +263,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         "aquawm: running on WAYLAND_DISPLAY={}",
         socket_name.to_string_lossy()
     );
-    if let Some(command) = cli.command {
-        let _ = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(command)
-            .env("WAYLAND_DISPLAY", &socket_name)
-            .spawn();
-    }
 
     event_loop.run(None, &mut data, |_| {})?;
 
@@ -256,6 +320,27 @@ impl XwmHandler for CalloopData {
         above: Option<X11Window>,
     ) {
         XwmHandler::configure_notify(&mut self.state, xwm, window, geometry, above)
+    }
+    fn property_notify(&mut self, xwm: XwmId, window: X11Surface, property: WmWindowProperty) {
+        XwmHandler::property_notify(&mut self.state, xwm, window, property)
+    }
+    fn allow_selection_access(&mut self, xwm: XwmId, selection: SelectionTarget) -> bool {
+        XwmHandler::allow_selection_access(&mut self.state, xwm, selection)
+    }
+    fn send_selection(
+        &mut self,
+        xwm: XwmId,
+        selection: SelectionTarget,
+        mime_type: String,
+        fd: OwnedFd,
+    ) {
+        XwmHandler::send_selection(&mut self.state, xwm, selection, mime_type, fd)
+    }
+    fn new_selection(&mut self, xwm: XwmId, selection: SelectionTarget, mime_types: Vec<String>) {
+        XwmHandler::new_selection(&mut self.state, xwm, selection, mime_types)
+    }
+    fn cleared_selection(&mut self, xwm: XwmId, selection: SelectionTarget) {
+        XwmHandler::cleared_selection(&mut self.state, xwm, selection)
     }
     fn maximize_request(&mut self, xwm: XwmId, window: X11Surface) {
         XwmHandler::maximize_request(&mut self.state, xwm, window)

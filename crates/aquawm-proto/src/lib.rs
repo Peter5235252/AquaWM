@@ -362,23 +362,53 @@ pub struct StateSnapshot {
     pub layout: Layout,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focused_window: Option<u64>,
+    /// X11 display number once XWayland is ready (`DISPLAY=:N`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x11_display: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
-    WindowOpened { window: WindowState },
-    WindowClosed { id: u64 },
-    WindowTitleChanged { id: u64, title: String },
-    FocusChanged { id: Option<u64> },
-    WorkspaceChanged { workspace: u8 },
-    LayoutChanged { layout: Layout },
-    OutputAdded { output: OutputState },
-    OutputRemoved { name: String },
-    ConfigApplied { revision: u64 },
-    ConfigError { message: String },
+    WindowOpened {
+        window: WindowState,
+    },
+    WindowClosed {
+        id: u64,
+    },
+    WindowTitleChanged {
+        id: u64,
+        title: String,
+    },
+    FocusChanged {
+        id: Option<u64>,
+    },
+    WorkspaceChanged {
+        workspace: u8,
+    },
+    LayoutChanged {
+        layout: Layout,
+    },
+    #[serde(rename = "xwayland_ready")]
+    XWaylandReady {
+        display: u32,
+    },
+    OutputAdded {
+        output: OutputState,
+    },
+    OutputRemoved {
+        name: String,
+    },
+    ConfigApplied {
+        revision: u64,
+    },
+    ConfigError {
+        message: String,
+    },
     ReloadRequested,
-    BindingPressed { name: String },
+    BindingPressed {
+        name: String,
+    },
     Shutdown,
 }
 
@@ -628,9 +658,18 @@ mod tests {
             workspaces: 4,
             layout: Layout::Master,
             focused_window: None,
+            x11_display: None,
         };
         let text = serde_json::to_string(&snap).unwrap();
         let back: StateSnapshot = serde_json::from_str(&text).unwrap();
         assert_eq!(back, snap);
+        // Older snapshots without x11_display still deserialize.
+        let old =
+            r#"{"outputs":[],"windows":[],"active_workspace":0,"workspaces":4,"layout":"master"}"#;
+        let back: StateSnapshot = serde_json::from_str(old).unwrap();
+        assert_eq!(back.x11_display, None);
+        let ready = Event::XWaylandReady { display: 1 };
+        let val = serde_json::to_value(&ready).unwrap();
+        assert_eq!(val["type"], "xwayland_ready");
     }
 }

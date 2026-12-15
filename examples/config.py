@@ -60,17 +60,29 @@ def build_config():
             "border_width": 2,
             "active_border": "#4ea1ff",
             "inactive_border": "#3a3a44",
-            "shadow": {"enabled": True, "size": 18, "opacity": 0.35, "color": "#000000"},
+            "shadow": {
+                "enabled": True,
+                "size": 18,
+                "opacity": 0.35,
+                "color": "#000000",
+                "all_windows": False,
+            },
         },
         "animations": {
             "enabled": True,
             "duration_ms": 180,
-            "curve": "ease-out",
+            "curve": "ease-out",  # linear | ease-out | ease-in-out | spring
             "window_move": True,
             "window_fade": True,
+            "window_close": True,
+            "border_transition": True,
             "workspace_switch": True,
         },
-        "effects": {"blur": {"enabled": False, "radius": 12, "passes": 2}, "window_opacity": 1.0},
+        "effects": {
+            "blur": {"enabled": False, "radius": 12, "passes": 2},
+            "window_opacity": 1.0,
+            "inactive_opacity": 1.0,
+        },
     }
 
 

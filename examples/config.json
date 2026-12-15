@@ -22,7 +22,8 @@
       "enabled": true,
       "size": 18,
       "opacity": 0.35,
-      "color": "#000000"
+      "color": "#000000",
+      "all_windows": false
     }
   },
   "animations": {
@@ -31,6 +32,8 @@
     "curve": "ease-out",
     "window_move": true,
     "window_fade": true,
+    "window_close": true,
+    "border_transition": true,
     "workspace_switch": true
   },
   "effects": {
@@ -39,6 +42,7 @@
       "radius": 12,
       "passes": 2
     },
-    "window_opacity": 1.0
+    "window_opacity": 1.0,
+    "inactive_opacity": 1.0
   }
 }

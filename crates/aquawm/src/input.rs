@@ -68,15 +68,31 @@ impl AquaWM {
                 self.pointer_location = location;
                 let mut hit_view_id = None;
                 if button_state == ButtonState::Pressed && !pointer.is_grabbed() {
-                    let hit = self
+                    if let Some((_, _, layer)) = self.layer_above_windows_under(location) {
+                        if layer.can_receive_keyboard_focus() {
+                            let target = self
+                                .exclusive_layer_surface()
+                                .unwrap_or_else(|| layer.wl_surface().clone());
+                            self.focus_layer_surface(target);
+                        }
+                    } else if let Some(window) = self
                         .space
                         .element_under(location)
-                        .map(|(window, _)| window.clone());
-                    if let Some(window) = hit {
+                        .map(|(window, _)| window.clone())
+                    {
                         if let Some(idx) = self.views.iter().position(|v| v.window == window) {
                             let id = self.views[idx].id;
-                            hit_view_id = Some(id);
-                            self.focus_view(Some(id));
+                            if !self.views[idx].unmanaged {
+                                hit_view_id = Some(id);
+                                self.focus_view(Some(id));
+                            }
+                        }
+                    } else if let Some((_, _, layer)) = self.layer_surface_under(location) {
+                        if layer.can_receive_keyboard_focus() {
+                            let target = self
+                                .exclusive_layer_surface()
+                                .unwrap_or_else(|| layer.wl_surface().clone());
+                            self.focus_layer_surface(target);
                         }
                     } else {
                         self.focus_view(None);

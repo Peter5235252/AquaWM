@@ -103,7 +103,7 @@ pub struct HardwareBackend {
     pub session: LibSeatSession,
     pub renderer: GlesRenderer,
     pub drm_output: DrmOut,
-    pub _manager: OutputManager,
+    pub manager: OutputManager,
     pub crtc: crtc::Handle,
     pub connector_name: String,
     pub drm_modes: Vec<smithay::reexports::drm::control::Mode>,
@@ -161,12 +161,21 @@ pub fn init_udev(
                 libinput_for_notifier.suspend();
                 if let Some(hw) = data.hardware.as_mut() {
                     hw.paused = true;
+                    hw.manager.pause();
                 }
             }
             SessionEvent::ActivateSession => {
                 let _ = libinput_for_notifier.resume();
-                if let Some(hw) = data.hardware.as_mut() {
+                let reactivate = if let Some(hw) = data.hardware.as_mut() {
                     hw.paused = false;
+                    let result = hw.manager.activate(true);
+                    hw.drm_output.reset_buffers();
+                    Some(result)
+                } else {
+                    None
+                };
+                if let Some(Err(e)) = reactivate {
+                    warn!("DRM session reactivation failed: {e}");
                 }
                 render_hardware(data);
             }
@@ -328,7 +337,7 @@ fn create_and_store_hardware(
         session: session.clone(),
         renderer,
         drm_output,
-        _manager: manager,
+        manager,
         crtc,
         connector_name: name,
         drm_modes: mode_list,
@@ -409,6 +418,7 @@ pub fn sync_output_mode(data: &mut CalloopData) {
             data.state.shaders.rounded = None;
             data.state.shaders.blur = None;
             data.state.shaders.border = None;
+            data.state.shaders.shadow = None;
             smithay::desktop::layer_map_for_output(&data.state.output).arrange();
             data.state.arrange();
         }
@@ -448,12 +458,15 @@ fn render_hardware(data: &mut CalloopData) {
         _ => false,
     };
     if vrr_want != hw.vrr {
-        hw.vrr = vrr_want;
         let result = hw
             .drm_output
             .with_compositor(|compositor| compositor.use_vrr(vrr_want));
-        if let Err(e) = result {
-            warn!("DRM VRR toggle failed: {e}");
+        match result {
+            Ok(()) => {
+                hw.vrr = vrr_want;
+                state.vrr_active = vrr_want;
+            }
+            Err(e) => warn!("DRM VRR toggle failed: {e}"),
         }
     }
 
@@ -489,6 +502,14 @@ fn render_hardware(data: &mut CalloopData) {
                 Some(output.clone())
             })
         });
+        {
+            let map = smithay::desktop::layer_map_for_output(&output);
+            for layer in map.layers() {
+                layer.send_frame(&output, elapsed, Some(std::time::Duration::ZERO), |_, _| {
+                    Some(output.clone())
+                });
+            }
+        }
         state.space.refresh();
         state.popups.cleanup();
         let _ = state.display_handle.flush_clients();

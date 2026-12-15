@@ -36,23 +36,31 @@ configuration protocol, plus a built-in effects/decorations pipeline.
     and udev/DRM/GBM/libseat/libinput hardware backend;
   - xdg-shell toplevels/tiling (master, dwindle, grid, monocle), workspaces,
     floating, focus cycle, rules, state protocol, actions;
-  - layer-shell (`wlr-layer-shell`) with exclusive zones;
+  - layer-shell (`wlr-layer-shell`) with exclusive zones, layer popups,
+    frame callbacks, and pointer/keyboard focus forwarding (exclusive and
+    on-demand keyboard interactivity);
   - clipboard: data_device, primary selection, wlr-data-control and
-    ext-data-control;
+    ext-data-control, with bidirectional XWayland clipboard/primary bridging;
   - XWayland with an X11 WM (`X11Wm`/`XwmHandler`) sharing the same tiling,
-    float, fullscreen, workspace and rule flows;
+    float, fullscreen, workspace and rule flows; X11 keyboard focus, close,
+    title/class notifications, override-redirect handling, and rule
+    re-evaluation; `--no-xwayland` to disable X11 support;
   - rendering pipeline: cover-fit wallpaper, background/bottom/top/overlay
-    layer-shell surfaces, rounded-corner windows (offscreen texture +
-    signed-distance shader), rounded focus borders, floating-window drop
-    shadows, configurable window opacity, frosted-glass backdrop blur
-    (multi-pass blur of the background/wallpaper and lower layers),
-    fallback warning bar, software cursor (client cursor images supported);
-  - animations: eased window move interpolation, window open fade, and
-    workspace-switch slide/fade;
-  - outputs: DRM fixed modes from `config.outputs` (listed modes preferred,
-    exact connector name then wildcard, omitted fields fall back to preferred;
-    unknown modes fall back to preferred) and VRR toggling (`vrr = 1` always,
-    `2` fullscreen-only).
+    layer-shell surfaces (including popups), rounded-corner windows (offscreen
+    texture + signed-distance shader), animated focus-border colors, soft
+    rounded drop shadows (floating only or `all_windows`), configurable window
+    and inactive opacity, frosted-glass backdrop blur (multi-pass blur of the
+    background/wallpaper and lower layers), fallback warning bar, software
+    cursor (client cursor images supported);
+  - animations: eased window move interpolation, window open fade, window
+    close fade from the last rendered frame, workspace-switch slide/fade, and
+    focus-border color transitions; curves `linear`, `ease-out`, `ease-in-out`
+    and `spring`;
+  - outputs and lifecycle: DRM fixed modes from `config.outputs` (listed modes
+    preferred, exact connector name then wildcard, omitted fields fall back to
+    preferred; unknown modes fall back to preferred), VRR toggling (`vrr = 1`
+    always, `2` fullscreen-only), session pause/activate handling, and clean
+    SIGINT/SIGTERM shutdown with socket cleanup.
 - `examples/` — config programs in Python (`config.py`, `config.sh`), a raw
   JSON snapshot (`config.json`), and a Rust example in
   `crates/aquawm-proto/examples/rust_config.rs`.
@@ -68,7 +76,9 @@ over newline-delimited JSON.
 - `aquawm [--config-prog <executable>]`; without `--config-prog` it uses
   `~/.config/aquawm/config` if executable.
 - The compositor sets `AQUAWM_CONFIG_SOCKET`, `AQUAWM_PROTOCOL_VERSION` and
-  `WAYLAND_DISPLAY` for the config program.
+  `WAYLAND_DISPLAY` for the config program; once XWayland is ready it also
+  sets `DISPLAY` (the config program is started after XWayland readiness, or
+  immediately when XWayland is disabled/unavailable).
 - One-shot programs may apply a snapshot and exit; long-running programs stay
   connected for events and re-apply on `reload_requested`.
 - Config program edits are watched with `notify`/inotify (150 ms debounce):
@@ -78,9 +88,10 @@ over newline-delimited JSON.
   `close_window`, `focus_window`, `move_window`, `set_window_floating`,
   `switch_workspace`, `quit`.
 - Events: `window_opened`, `window_closed`, `window_title_changed`,
-  `focus_changed`, `workspace_changed`, `layout_changed`, `output_added`,
-  `output_removed`, `config_applied`, `config_error`, `reload_requested`,
-  `binding_pressed`, `shutdown`.
+  `focus_changed`, `workspace_changed`, `layout_changed`, `xwayland_ready`,
+  `output_added`, `output_removed`, `config_applied`, `config_error`,
+  `reload_requested`, `binding_pressed`, `shutdown`.
+- State snapshots include `x11_display` once XWayland is ready.
 - Snapshot validation is atomic: invalid snapshots return `CONFIG_INVALID`
   with per-field messages and leave the previous config untouched.
 - Workspace indices in protocol state/commands are zero-based; legacy
@@ -109,7 +120,8 @@ aquawm-ctl --socket <sock> quit
 
 Hardware (DRM/KMS, from a TTY; requires seatd/logind session):
 `aquawm --backend udev` (auto selects udev when no nested display env is set).
-Backend selection: `--backend auto|winit|udev`.
+Backend selection: `--backend auto|winit|udev`. Add `--no-xwayland` to skip
+starting XWayland/X11 support.
 
 ### Dependencies (Arch/CachyOS)
 
@@ -129,14 +141,14 @@ NixOS: `nix develop`, `nix build`, or import `nixosModules.aquawm` and set
   test. It handles one GPU/output at a time, ignores hotplugged outputs, and
   falls back to the preferred driver-listed mode when a configured mode is
   not offered by the driver (it never synthesizes custom modes).
-- Window close fade is not animated (the surface is destroyed by the client
-  before a fade could render); open fade and workspace-switch slide/fade are.
 - XWayland is spawned eagerly at startup (idle until an X11 client connects)
-  rather than lazily on first X connection; X11 clipboard selection bridging
-  is not wired.
-- Layer-shell input forwarding remains a gap (same as the original).
-- Window rules apply at first commit using app_id/class/title; later title
-  changes do not re-evaluate rules.
+  unless `--no-xwayland` is passed; true lazy spawn on first X connection is
+  not implemented.
+- Explicit xdg-shell popup grabs (pointer/keyboard grab on popups) are not
+  implemented; layer-shell keyboard interactivity and pointer focus are.
+- Window rules are evaluated at first commit and re-evaluated when
+  app_id/class/title or config rules change, only adjusting geometry when the
+  matching rule outcome changes.
 
 ## Testing
 
@@ -147,6 +159,8 @@ cargo fmt --all -- --check
 ./scripts/check-no-unsafe.sh
 ```
 
-The test suite covers core geometry/config/protocol logic, config broker
-spawning/watching/throttling, CLI end-to-end flows, a Python config program,
-and error handling.
+The test suite covers core geometry/config/protocol logic, animation curves
+and colors, config broker spawning/watching/throttling, deferred config
+program startup, CLI end-to-end flows, a Python config program, and error
+handling. Nested runtime checks also cover XWayland windows, title/class rule
+re-evaluation, bidirectional X11 clipboard bridging, and signal shutdown.

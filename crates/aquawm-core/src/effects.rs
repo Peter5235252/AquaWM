@@ -86,6 +86,24 @@ impl<'de> Deserialize<'de> for Color {
     }
 }
 
+impl Color {
+    /// Linearly interpolate between two colors in sRGB space.
+    pub fn lerp(from: Color, to: Color, t: f32) -> Color {
+        let t = t.clamp(0.0, 1.0);
+        let mix = |a: u8, b: u8| -> u8 {
+            (a as f32 + (b as f32 - a as f32) * t)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        Color::rgba(
+            mix(from.r, to.r),
+            mix(from.g, to.g),
+            mix(from.b, to.b),
+            mix(from.a, to.a),
+        )
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Shadow {
@@ -95,6 +113,8 @@ pub struct Shadow {
     /// 0.0 ..= 1.0
     pub opacity: f32,
     pub color: Color,
+    /// Also draw drop shadows around tiled (and other non-floating) windows.
+    pub all_windows: bool,
 }
 
 impl Default for Shadow {
@@ -104,6 +124,7 @@ impl Default for Shadow {
             size: 18,
             opacity: 0.35,
             color: Color::rgb(0, 0, 0),
+            all_windows: false,
         }
     }
 }
@@ -143,6 +164,33 @@ pub enum AnimationCurve {
     Spring,
 }
 
+impl AnimationCurve {
+    /// Evaluate the normalized curve at progress `t` (clamped to `0..=1`).
+    /// Curves other than `Linear` may slightly overshoot 1.0 (spring), so
+    /// callers animating opacity should clamp the result.
+    pub fn apply(self, t: f32) -> f32 {
+        let t = t.clamp(0.0, 1.0);
+        match self {
+            AnimationCurve::Linear => t,
+            AnimationCurve::EaseOut => 1.0 - (1.0 - t).powi(3),
+            AnimationCurve::EaseInOut => {
+                if t < 0.5 {
+                    4.0 * t * t * t
+                } else {
+                    1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+                }
+            }
+            AnimationCurve::Spring => {
+                if t >= 1.0 {
+                    1.0
+                } else {
+                    1.0 - (-6.0 * t).exp() * (7.0 * t).cos()
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Animations {
@@ -152,6 +200,10 @@ pub struct Animations {
     pub curve: AnimationCurve,
     pub window_move: bool,
     pub window_fade: bool,
+    /// Fade a closed window's last rendered frame instead of popping it away.
+    pub window_close: bool,
+    /// Smoothly interpolate focus border colors.
+    pub border_transition: bool,
     pub workspace_switch: bool,
 }
 
@@ -163,6 +215,8 @@ impl Default for Animations {
             curve: AnimationCurve::EaseOut,
             window_move: true,
             window_fade: true,
+            window_close: true,
+            border_transition: true,
             workspace_switch: true,
         }
     }
@@ -194,6 +248,8 @@ pub struct Effects {
     pub blur: Blur,
     /// Global window opacity, 0.1 ..= 1.0.
     pub window_opacity: f32,
+    /// Opacity multiplier for unfocused windows, 0.1 ..= 1.0 (1.0 disables).
+    pub inactive_opacity: f32,
 }
 
 impl Default for Effects {
@@ -201,6 +257,7 @@ impl Default for Effects {
         Self {
             blur: Blur::default(),
             window_opacity: 1.0,
+            inactive_opacity: 1.0,
         }
     }
 }
@@ -227,11 +284,38 @@ mod tests {
         let effects = Effects::default();
         assert!(!effects.blur.enabled);
         assert_eq!(effects.window_opacity, 1.0);
+        assert_eq!(effects.inactive_opacity, 1.0);
         let deco = Decorations::default();
         assert_eq!(deco.corner_radius, 10);
         assert_eq!(deco.border_width, 2);
+        assert!(!deco.shadow.all_windows);
         let json = serde_json::to_string(&deco).unwrap();
         let back: Decorations = serde_json::from_str(&json).unwrap();
         assert_eq!(back, deco);
+        let anim = Animations::default();
+        assert!(anim.window_close);
+        assert!(anim.border_transition);
+    }
+
+    #[test]
+    fn animation_curves_and_color_lerp() {
+        for curve in [
+            AnimationCurve::Linear,
+            AnimationCurve::EaseOut,
+            AnimationCurve::EaseInOut,
+            AnimationCurve::Spring,
+        ] {
+            assert_eq!(curve.apply(0.0), 0.0);
+            assert!((curve.apply(1.0) - 1.0).abs() < 1e-5);
+            assert!(curve.apply(0.5).is_finite());
+        }
+        assert_eq!(AnimationCurve::Linear.apply(0.25), 0.25);
+        assert!(AnimationCurve::EaseOut.apply(0.5) > 0.5);
+        let a = Color::rgb(0, 100, 200);
+        let b = Color::rgb(100, 200, 0);
+        assert_eq!(Color::lerp(a, b, 0.0), a);
+        assert_eq!(Color::lerp(a, b, 1.0), b);
+        assert_eq!(Color::lerp(a, b, 0.5), Color::rgb(50, 150, 100));
+        assert_eq!(Color::lerp(a, b, 2.0), b);
     }
 }

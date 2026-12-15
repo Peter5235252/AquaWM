@@ -73,6 +73,10 @@ pub struct ServiceOptions {
     pub socket_path: PathBuf,
     pub config_program: Option<ConfigProgram>,
     pub debounce_ms: u64,
+    /// Serve the socket immediately but wait to spawn the config program
+    /// until [`ServiceHandle::start_config_program`] is called (used to pass
+    /// XWayland's `DISPLAY` once it is known).
+    pub defer_config_program: bool,
 }
 
 /// Cloneable handle used by the compositor main loop to talk to the broker.
@@ -119,6 +123,15 @@ impl ServiceHandle {
         self.tx.send(HandleCommand::RestartProgram).is_ok()
     }
 
+    /// Spawn the config program if it was deferred, adding the given
+    /// environment variables (e.g. XWayland's `DISPLAY`) first. No-op when
+    /// the program was not deferred or has already been started.
+    pub fn start_config_program(&self, env: &[(String, String)]) -> bool {
+        self.tx
+            .send(HandleCommand::StartConfigProgram { env: env.to_vec() })
+            .is_ok()
+    }
+
     /// Stop the broker, flush/close clients, kill the child, remove the
     /// socket. Blocks briefly until the broker thread has finished cleanup.
     pub fn stop(&self) -> bool {
@@ -158,6 +171,7 @@ pub(crate) fn start_service(
         backoff_until: None,
         quick_exits: 0,
         last_spawn: None,
+        program_started: false,
         stop_flag: stop_flag.clone(),
         input_tx: input_tx.clone(),
         done: done.clone(),
@@ -210,6 +224,7 @@ impl ServiceOptions {
             socket_path: socket_path.into(),
             config_program: None,
             debounce_ms: aquawm_core::configwatch::CONFIG_RELOAD_DEBOUNCE_MS,
+            defer_config_program: false,
         }
     }
 
@@ -220,6 +235,11 @@ impl ServiceOptions {
 
     pub fn with_debounce_ms(mut self, debounce_ms: u64) -> Self {
         self.debounce_ms = debounce_ms;
+        self
+    }
+
+    pub fn with_deferred_config_program(mut self, defer: bool) -> Self {
+        self.defer_config_program = defer;
         self
     }
 
@@ -245,6 +265,9 @@ enum HandleCommand {
     Notify(Notification),
     RequestReload(ReloadSource),
     RestartProgram,
+    StartConfigProgram {
+        env: Vec<(String, String)>,
+    },
     Stop,
 }
 
@@ -269,6 +292,7 @@ struct Broker {
     backoff_until: Option<Instant>,
     quick_exits: u32,
     last_spawn: Option<Instant>,
+    program_started: bool,
     stop_flag: Arc<AtomicBool>,
     input_tx: Sender<BrokerInput>,
     done: Arc<(Mutex<bool>, Condvar)>,
@@ -287,7 +311,9 @@ impl Broker {
     fn run(mut self, rx: Receiver<BrokerInput>, handle_rx: Receiver<HandleCommand>) {
         if self.options.config_program.is_some() {
             self.setup_watcher();
-            self.spawn_program();
+            if !self.options.defer_config_program {
+                self.start_program(&[]);
+            }
         }
 
         loop {
@@ -385,6 +411,8 @@ impl Broker {
         };
         let mut cmd = Command::new(&program.program);
         cmd.args(&program.args)
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
             .env(ENV_CONFIG_SOCKET, &self.socket_path)
             .env(ENV_PROTOCOL_VERSION, PROTOCOL_VERSION.to_string())
             .envs(&program.env)
@@ -473,9 +501,22 @@ impl Broker {
             self.broadcast(&text);
         }
         self.emit(ServiceEvent::ReloadRequested { source });
-        if self.options.config_program.is_some() && self.child.is_none() {
+        if self.options.config_program.is_some() && self.child.is_none() && self.program_started {
             self.spawn_program();
         }
+    }
+
+    fn start_program(&mut self, env: &[(String, String)]) {
+        if self.program_started || self.options.config_program.is_none() {
+            return;
+        }
+        self.program_started = true;
+        if let Some(program) = self.options.config_program.as_mut() {
+            for (key, value) in env {
+                program.env.insert(key.clone(), value.clone());
+            }
+        }
+        self.spawn_program();
     }
 
     fn restart_program(&mut self) {
@@ -489,6 +530,7 @@ impl Broker {
         self.quick_exits = 0;
         self.last_spawn = None;
         if self.options.config_program.is_some() {
+            self.program_started = true;
             self.spawn_program();
         }
     }
@@ -530,6 +572,7 @@ impl Broker {
             }
             HandleCommand::RequestReload(source) => self.trigger_reload(source),
             HandleCommand::RestartProgram => self.restart_program(),
+            HandleCommand::StartConfigProgram { env } => self.start_program(&env),
             HandleCommand::Stop => return true,
         }
         false
@@ -744,6 +787,7 @@ mod tests {
                     workspaces: 4,
                     layout: Layout::Master,
                     focused_window: None,
+                    x11_display: None,
                 };
                 assert!(handle.respond(c, Response::success(req.id, snap).unwrap()));
             }
@@ -968,6 +1012,46 @@ mod tests {
         ));
         thread::sleep(Duration::from_millis(150));
         assert_eq!(fs::read_to_string(&marker).unwrap().lines().count(), 2);
+
+        handle.stop();
+        assert!(wait_until(|| !socket.exists(), Duration::from_secs(2)));
+    }
+
+    #[test]
+    fn deferred_program_starts_with_injected_env() {
+        let socket = temp_socket("deferred");
+        let dir = socket.parent().unwrap().to_path_buf();
+        let marker = dir.join("display.txt");
+        let script = dir.join("config-prog.sh");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$DISPLAY\" > {}\nexit 0\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let opts = ServiceOptions::new(&socket)
+            .with_config_program(ConfigProgram::new(&script))
+            .with_deferred_config_program(true);
+        let handle = opts.start(|_| {}).unwrap();
+        assert!(wait_until(|| socket.exists(), Duration::from_secs(2)));
+        thread::sleep(Duration::from_millis(200));
+        assert!(
+            !marker.exists(),
+            "deferred config program must not start before start_config_program"
+        );
+
+        assert!(handle.start_config_program(&[("DISPLAY".into(), ":42".into())]));
+        assert!(wait_until(|| marker.exists(), Duration::from_secs(3)));
+        assert_eq!(fs::read_to_string(&marker).unwrap().trim(), ":42");
+
+        // Calling start again is a no-op and does not respawn.
+        assert!(handle.start_config_program(&[("DISPLAY".into(), ":99".into())]));
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(fs::read_to_string(&marker).unwrap().trim(), ":42");
 
         handle.stop();
         assert!(wait_until(|| !socket.exists(), Duration::from_secs(2)));

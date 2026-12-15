@@ -101,6 +101,14 @@ pub fn init_winit(
                             Some(output.clone())
                         })
                     });
+                    {
+                        let map = layer_map_for_output(&output);
+                        for layer in map.layers() {
+                            layer.send_frame(&output, elapsed, Some(Duration::ZERO), |_, _| {
+                                Some(output.clone())
+                            });
+                        }
+                    }
                     state.space.refresh();
                     state.popups.cleanup();
                     let _ = state.display_handle.flush_clients();

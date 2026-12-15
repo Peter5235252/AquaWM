@@ -302,6 +302,7 @@ impl Config {
         self.effects.blur.radius = self.effects.blur.radius.clamp(0, 64);
         self.effects.blur.passes = self.effects.blur.passes.clamp(1, 4);
         self.effects.window_opacity = clamp_finite(self.effects.window_opacity, 0.1, 1.0, 1.0);
+        self.effects.inactive_opacity = clamp_finite(self.effects.inactive_opacity, 0.1, 1.0, 1.0);
 
         if errors.is_empty() {
             Ok(self)
@@ -543,7 +544,11 @@ mod tests {
             "bindings": [],
             "decorations": {"corner_radius": 500, "border_width": 99},
             "animations": {"duration_ms": 99999},
-            "effects": {"blur": {"radius": 999, "passes": 99}, "window_opacity": 3.0}
+            "effects": {
+                "blur": {"radius": 999, "passes": 99},
+                "window_opacity": 3.0,
+                "inactive_opacity": 0.0
+            }
         }"#;
         let cfg: Config = serde_json::from_str(json).unwrap();
         let cfg = cfg.validate().unwrap();
@@ -564,6 +569,7 @@ mod tests {
         assert_eq!(cfg.effects.blur.radius, 64);
         assert_eq!(cfg.effects.blur.passes, 4);
         assert_eq!(cfg.effects.window_opacity, 1.0);
+        assert_eq!(cfg.effects.inactive_opacity, 0.1);
     }
 
     #[test]
