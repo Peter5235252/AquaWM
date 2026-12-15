@@ -71,6 +71,28 @@ fn send_session_constraints(state: &AquaWM, session: &ExtImageCopyCaptureSession
     let h = size.h.max(1) as u32;
     session.buffer_size(w, h);
     session.shm_format(wl_shm::Format::Argb8888);
+    if let Some(device) = state.dmabuf_main_device {
+        session.dmabuf_device(device.to_ne_bytes().to_vec());
+        if let Some(formats) = &state.dmabuf_render_formats {
+            use smithay::backend::allocator::Fourcc;
+            use std::collections::BTreeMap;
+            let mut by_code: BTreeMap<u32, Vec<u64>> = BTreeMap::new();
+            for format in formats.iter() {
+                if matches!(format.code, Fourcc::Abgr8888 | Fourcc::Xbgr8888)
+                    && u64::from(format.modifier) == 0
+                {
+                    by_code.entry(format.code as u32).or_default().push(0u64);
+                }
+            }
+            for (code, modifiers) in by_code {
+                let mut bytes = Vec::with_capacity(modifiers.len() * 8);
+                for modifier in modifiers {
+                    bytes.extend_from_slice(&modifier.to_ne_bytes());
+                }
+                session.dmabuf_format(code, bytes);
+            }
+        }
+    }
     session.done();
     (w, h)
 }

@@ -64,6 +64,7 @@ fn clipped_region(
 fn send_shm_buffer_event(
     state: &AquaWM,
     frame: &ZwlrScreencopyFrameV1,
+    protocol_version: u32,
     region: Rectangle<i32, Logical>,
 ) {
     let logical = output_size(state);
@@ -82,11 +83,35 @@ fn send_shm_buffer_event(
         height,
         width.saturating_mul(4),
     );
+    tracing::debug!(
+        protocol_version,
+        frame_version = frame.version(),
+        width,
+        height,
+        "screencopy buffer events"
+    );
+    if protocol_version >= 3 {
+        let mut codes: Vec<u32> = Vec::new();
+        if let Some(formats) = &state.dmabuf_render_formats {
+            for code in [
+                smithay::backend::allocator::Fourcc::Abgr8888,
+                smithay::backend::allocator::Fourcc::Xbgr8888,
+            ] {
+                if formats.iter().any(|f| f.code == code) && !codes.contains(&(code as u32)) {
+                    codes.push(code as u32);
+                }
+            }
+        }
+        for code in codes {
+            frame.linux_dmabuf(code, width, height);
+        }
+        frame.buffer_done();
+    }
 }
 
 impl ScreencopyState {
     pub fn new(dh: &DisplayHandle) -> Self {
-        let global = dh.create_global::<AquaWM, ZwlrScreencopyManagerV1, _>(2, ());
+        let global = dh.create_global::<AquaWM, ZwlrScreencopyManagerV1, _>(3, ());
         Self { global }
     }
 }
@@ -108,7 +133,7 @@ impl Dispatch<ZwlrScreencopyManagerV1, (), AquaWM> for ScreencopyState {
     fn request(
         state: &mut AquaWM,
         _client: &Client,
-        _manager: &ZwlrScreencopyManagerV1,
+        manager: &ZwlrScreencopyManagerV1,
         request: zwlr_screencopy_manager_v1::Request,
         _data: &(),
         _dh: &DisplayHandle,
@@ -130,7 +155,7 @@ impl Dispatch<ZwlrScreencopyManagerV1, (), AquaWM> for ScreencopyState {
                         used: AtomicBool::new(false),
                     },
                 );
-                send_shm_buffer_event(state, &frame, region);
+                send_shm_buffer_event(state, &frame, manager.version(), region);
             }
             zwlr_screencopy_manager_v1::Request::CaptureOutputRegion {
                 frame,
@@ -151,7 +176,7 @@ impl Dispatch<ZwlrScreencopyManagerV1, (), AquaWM> for ScreencopyState {
                         used: AtomicBool::new(false),
                     },
                 );
-                send_shm_buffer_event(state, &frame, region);
+                send_shm_buffer_event(state, &frame, manager.version(), region);
                 if region.size.w <= 0 || region.size.h <= 0 {
                     frame.failed();
                 }

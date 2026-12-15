@@ -2,6 +2,7 @@
 
 use crate::CalloopData;
 use crate::render;
+use smithay::backend::egl::EGLDevice;
 use smithay::backend::renderer::ImportDma;
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::gles::GlesRenderer;
@@ -25,7 +26,17 @@ pub fn init_winit(
         .with_visible(true);
     let (mut backend, winit) = winit::init_from_attributes::<GlesRenderer>(attributes)?;
     let dmabuf_formats = backend.renderer().dmabuf_formats();
-    data.state.enable_dmabuf(dmabuf_formats);
+    let dmabuf_render_formats = backend
+        .renderer()
+        .egl_context()
+        .dmabuf_render_formats()
+        .clone();
+    let dmabuf_device = EGLDevice::device_for_display(backend.renderer().egl_context().display())
+        .ok()
+        .and_then(|device| device.try_get_render_node().ok().flatten())
+        .map(|node| node.dev_id());
+    data.state
+        .enable_dmabuf(dmabuf_formats, dmabuf_render_formats, dmabuf_device);
     let state = &mut data.state;
 
     let mode = Mode {

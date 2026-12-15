@@ -298,9 +298,12 @@ fn create_and_store_hardware(
         return Err("software EGL device".into());
     }
     let render_node = egl_device.try_get_render_node().ok().flatten();
+    let dmabuf_device = render_node.as_ref().map(|node| node.dev_id());
     let context = EGLContext::new(&egl_display)?;
     let mut renderer = aquawm_egl::new_gles_renderer(context)?;
-    data.state.enable_dmabuf(renderer.dmabuf_formats());
+    let render_format_set = renderer.egl_context().dmabuf_render_formats().clone();
+    data.state
+        .enable_dmabuf(renderer.dmabuf_formats(), render_format_set, dmabuf_device);
     let render_formats: Vec<_> = renderer
         .egl_context()
         .dmabuf_render_formats()

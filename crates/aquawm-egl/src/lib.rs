@@ -230,3 +230,54 @@ pub fn write_shm_argb(
         Err(e) => Err(format!("cannot access shm buffer: {e}")),
     }
 }
+
+/// Copy tightly packed RGBA8 pixels into a linear single-plane dmabuf
+/// (`ABGR8888` / `XBGR8888` DRM layout). Bounds and plane layout are checked
+/// before the write; the raw mapping pointer does not escape this function.
+#[allow(unsafe_code)]
+pub fn write_dmabuf_rgba(
+    dmabuf: &smithay::backend::allocator::dmabuf::Dmabuf,
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    flipped: bool,
+) -> Result<(), String> {
+    use smithay::backend::allocator::dmabuf::{DmabufMappingMode, DmabufSyncFlags};
+    if dmabuf.num_planes() != 1 {
+        return Err("capture dmabuf must be single-plane".into());
+    }
+    let stride = dmabuf.strides().next().ok_or("missing dmabuf stride")? as usize;
+    let offset = dmabuf.offsets().next().ok_or("missing dmabuf offset")? as usize;
+    let row_bytes = (width as usize).checked_mul(4).ok_or("size overflow")?;
+    let rows = height as usize;
+    if stride < row_bytes || pixels.len() < row_bytes.saturating_mul(rows) {
+        return Err("dmabuf layout does not match capture size".into());
+    }
+    let _ = dmabuf.sync_plane(0, DmabufSyncFlags::WRITE | DmabufSyncFlags::START);
+    let mapping = dmabuf
+        .map_plane(0, DmabufMappingMode::WRITE)
+        .map_err(|e| format!("cannot map dmabuf plane: {e}"))?;
+    let last_row = offset
+        .checked_add(stride.saturating_mul(rows.saturating_sub(1)))
+        .ok_or("dmabuf offset overflow")?;
+    let end = last_row
+        .checked_add(row_bytes)
+        .ok_or("dmabuf end overflow")?;
+    if end > mapping.length() {
+        let _ = dmabuf.sync_plane(0, DmabufSyncFlags::WRITE | DmabufSyncFlags::END);
+        return Err("dmabuf mapping is too small".into());
+    }
+    // SAFETY: `mapping` owns a valid mapping of at least `mapping.length()`
+    // bytes for the lifetime of `mapping`; bounds above guarantee every row
+    // destination lies in the mapping and `pixels` contains full rows.
+    unsafe {
+        let base = (mapping.ptr() as *mut u8).add(offset);
+        for y in 0..rows {
+            let src_y = if flipped { rows - 1 - y } else { y };
+            let src = &pixels[src_y * row_bytes..(src_y + 1) * row_bytes];
+            std::ptr::copy_nonoverlapping(src.as_ptr(), base.add(y * stride), row_bytes);
+        }
+    }
+    let _ = dmabuf.sync_plane(0, DmabufSyncFlags::WRITE | DmabufSyncFlags::END);
+    Ok(())
+}

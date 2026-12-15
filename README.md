@@ -50,7 +50,8 @@ configuration protocol, plus a built-in effects/decorations pipeline.
     keyboard-shortcuts-inhibit, ext-session-lock, ext-foreign-toplevel-list,
     wlr-data-control, ext-data-control, primary-selection and data_device,
     client drag-and-drop with icon rendering, `wlr-screencopy-v1` and
-    `ext-image-copy-capture-v1` (wl_shm output capture with cursor option),
+    `ext-image-copy-capture-v1` (wl_shm and linux-dmabuf output capture with
+    cursor option),
     `wp_presentation`, `zwp_virtual_keyboard_v1`,
     `zwlr_virtual_pointer_v1`, `zwp_text_input_manager_v3` and
     `zwp_input_method_manager_v2` (IME popup surfaces supported),
@@ -122,6 +123,8 @@ over newline-delimited JSON.
   `maximized`/`sticky` per window and the active workspace's layout.
 - Output entries accept `name`, `width`, `height`, `refresh` and `scale`
   (empty name is a wildcard; exact connector name wins over wildcard).
+- Default wallpaper is `/home/csemanpeter/Képek/Wallpapers/SnowyPines.jpg`;
+  override it with the top-level `wallpaper` config field.
 - Rules accept `floating`, `workspace`, `fullscreen`, `maximized`, `sticky`,
   `opacity`, and `border_color`; `match` fields support `ignore_case` and
   `match_mode` (`substring`, `exact`, `glob` with `*`/`?`).
@@ -190,9 +193,8 @@ NixOS: `nix develop`, `nix build`, or import `nixosModules.aquawm` and set
   unless `--no-xwayland` is passed; true lazy spawn on first X connection is
   not implemented.
 - linux-dmabuf exposes a v3 format global without v4 per-surface feedback;
-  screen capture buffers are wl_shm only.
-- Screen capture supports `wl_shm` buffers only (no linux-dmabuf capture).
-  X11 drag-and-drop (XDnD) is not bridged to Wayland DnD. Gamma control is
+  screen capture dmabuf buffers require linear single-plane ABGR/XBGR buffers.
+- X11 drag-and-drop (XDnD) is not bridged to Wayland DnD. Gamma control is
   applied on DRM hardware and accepted as a no-op on winit. Tablet pad
   buttons/ring/strip and LEDs are not implemented yet (tablet tools and
   pressure/tilt/rotation/buttons are). Presentation feedback is emitted for toplevel/layer/lock

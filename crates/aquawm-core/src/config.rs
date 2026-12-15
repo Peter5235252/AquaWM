@@ -416,14 +416,11 @@ pub fn config_base_dir() -> PathBuf {
 fn default_config_path_in(base: &Path) -> PathBuf {
     base.join("aquawm").join("config")
 }
-fn default_wallpaper_path_in(base: &Path) -> PathBuf {
-    base.join("aquawm").join("wallpaper.jpg")
-}
+/// Built-in default wallpaper shown when no wallpaper is configured.
+pub const DEFAULT_WALLPAPER_PATH: &str = "/home/csemanpeter/Képek/Wallpapers/SnowyPines.jpg";
+
 fn legacy_config_path_in(base: &Path) -> PathBuf {
     base.join("tilewm").join("init.lua")
-}
-fn legacy_wallpaper_path_in(base: &Path) -> PathBuf {
-    base.join("tilewm").join("wallpaper.jpg")
 }
 
 /// Default config program path: `$XDG_CONFIG_HOME/aquawm/config`.
@@ -431,9 +428,9 @@ pub fn default_config_path() -> PathBuf {
     default_config_path_in(&config_base_dir())
 }
 
-/// Default wallpaper path next to the config program.
+/// Default wallpaper path (built-in SnowyPines image).
 pub fn default_wallpaper_path() -> PathBuf {
-    default_wallpaper_path_in(&config_base_dir())
+    PathBuf::from(DEFAULT_WALLPAPER_PATH)
 }
 
 /// Pre-rename config location honored once when the new one is absent.
@@ -461,20 +458,11 @@ pub fn resolve_config_path(explicit: &Path) -> PathBuf {
     resolve_config_path_in(&config_base_dir(), explicit)
 }
 
-fn resolve_wallpaper_path_in(base: &Path, configured: &str) -> PathBuf {
-    let default = default_wallpaper_path_in(base);
-    let configured_path = Path::new(configured);
-    if !configured.is_empty() && configured_path != default {
-        return configured_path.to_path_buf();
+fn resolve_wallpaper_path_in(_base: &Path, configured: &str) -> PathBuf {
+    if configured.is_empty() {
+        return default_wallpaper_path();
     }
-    if default.exists() {
-        return default;
-    }
-    let legacy = legacy_wallpaper_path_in(base);
-    if legacy.exists() {
-        return legacy;
-    }
-    default
+    PathBuf::from(configured)
 }
 
 /// Resolve the wallpaper image; an explicit non-default path is honored even
@@ -504,7 +492,7 @@ mod tests {
         assert!((0.54..0.56).contains(&c.mfact));
         assert_eq!(c.nmaster, 1);
         assert_eq!(c.workspaces, 4);
-        assert!(c.wallpaper.ends_with("aquawm/wallpaper.jpg"));
+        assert_eq!(c.wallpaper, DEFAULT_WALLPAPER_PATH);
         assert_eq!(c.layout, Layout::Master);
         assert_eq!(c.terminal, "kitty");
         assert!((0.49..0.51).contains(&c.split_ratio));
@@ -530,7 +518,7 @@ mod tests {
         );
         assert_eq!(
             resolve_wallpaper_path_in(&base, ""),
-            base.join("aquawm/wallpaper.jpg")
+            PathBuf::from(DEFAULT_WALLPAPER_PATH)
         );
 
         fs::create_dir_all(base.join("aquawm")).unwrap();
@@ -543,16 +531,9 @@ mod tests {
             resolve_config_path_in(&base, Path::new("/tmp/x")),
             PathBuf::from("/tmp/x")
         );
-        let default_wallpaper = default_wallpaper_path_in(&base);
         assert_eq!(
-            resolve_wallpaper_path_in(&base, &default_wallpaper.to_string_lossy()),
-            base.join("aquawm/wallpaper.jpg")
-        );
-
-        fs::write(base.join("tilewm/wallpaper.jpg"), "fakejpeg").unwrap();
-        assert_eq!(
-            resolve_wallpaper_path_in(&base, &default_wallpaper.to_string_lossy()),
-            base.join("tilewm/wallpaper.jpg")
+            resolve_wallpaper_path_in(&base, DEFAULT_WALLPAPER_PATH),
+            PathBuf::from(DEFAULT_WALLPAPER_PATH)
         );
         assert_eq!(
             resolve_wallpaper_path_in(&base, "/tmp/custom.jpg"),
@@ -578,8 +559,8 @@ mod tests {
             PathBuf::from("/tmp/.config/aquawm/config")
         );
         assert_eq!(
-            default_wallpaper_path_in(&base),
-            PathBuf::from("/tmp/.config/aquawm/wallpaper.jpg")
+            default_wallpaper_path(),
+            PathBuf::from(DEFAULT_WALLPAPER_PATH)
         );
     }
 

@@ -4,7 +4,7 @@
 use crate::imagecopy::{PendingExtCapture, fail_ext_capture, finish_ext_capture};
 use crate::screencopy::{PendingScreencopy, finish_capture, valid_capture_region};
 use crate::state::{AquaWM, CursorStatus};
-use smithay::backend::allocator::Fourcc;
+use smithay::backend::allocator::{Buffer as AllocBuffer, Fourcc};
 use smithay::backend::renderer::element::memory::MemoryRenderBufferRenderElement;
 use smithay::backend::renderer::element::solid::SolidColorRenderElement;
 use smithay::backend::renderer::element::surface::{
@@ -27,6 +27,7 @@ use smithay::reexports::wayland_server::Resource;
 use smithay::utils::{
     Buffer as BufferCoord, IsAlive, Logical, Physical, Point, Rectangle, Scale, Size, Transform,
 };
+use smithay::wayland::dmabuf::get_dmabuf;
 use smithay::wayland::shell::wlr_layer::Layer as WlrLayer;
 
 #[derive(Default)]
@@ -576,8 +577,51 @@ fn copy_capture_to_buffer(
     read_region: Rectangle<i32, BufferCoord>,
     buffer: &smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer,
 ) -> Result<(i32, i32), String> {
+    let tex_h = texture.size().h;
+    let gl_region = Rectangle::<i32, BufferCoord>::new(
+        (
+            read_region.loc.x,
+            tex_h - read_region.loc.y - read_region.size.h,
+        )
+            .into(),
+        read_region.size,
+    );
+    let dmabuf = get_dmabuf(buffer).ok();
+    if let Some(dmabuf) = dmabuf {
+        let width = AllocBuffer::width(dmabuf) as i32;
+        let height = AllocBuffer::height(dmabuf) as i32;
+        if width != read_region.size.w || height != read_region.size.h {
+            return Err(format!(
+                "dmabuf size {}x{} does not match capture {}x{}",
+                width, height, read_region.size.w, read_region.size.h
+            ));
+        }
+        let format = AllocBuffer::format(dmabuf);
+        if !matches!(format.code, Fourcc::Abgr8888 | Fourcc::Xbgr8888) {
+            return Err(format!("unsupported dmabuf format {:?}", format.code));
+        }
+        if u64::from(format.modifier) != 0 {
+            return Err(format!(
+                "unsupported dmabuf modifier {:?} (linear required)",
+                format.modifier
+            ));
+        }
+        let mapping = renderer
+            .copy_texture(texture, gl_region, Fourcc::Abgr8888)
+            .map_err(|e| format!("readback failed: {e}"))?;
+        let flipped = mapping.flipped();
+        let mw = mapping.width();
+        let mh = mapping.height();
+        let result = match renderer.map_texture(&mapping) {
+            Ok(pixels) => aquawm_egl::write_dmabuf_rgba(dmabuf, pixels, mw, mh, flipped),
+            Err(e) => Err(format!("map failed: {e}")),
+        };
+        drop(mapping);
+        result?;
+        return Ok((width, height));
+    }
     let mapping = renderer
-        .copy_texture(texture, read_region, Fourcc::Argb8888)
+        .copy_texture(texture, gl_region, Fourcc::Argb8888)
         .map_err(|e| format!("readback failed: {e}"))?;
     let flipped = mapping.flipped();
     let width = mapping.width();

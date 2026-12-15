@@ -229,6 +229,8 @@ pub struct AquaWM {
     pub dmabuf_state: DmabufState,
     pub dmabuf_global: Option<DmabufGlobal>,
     pub dmabuf_formats: Option<FormatSet>,
+    pub dmabuf_render_formats: Option<FormatSet>,
+    pub dmabuf_main_device: Option<u64>,
     pub viewporter_state: ViewporterState,
     pub fractional_scale_state: FractionalScaleManagerState,
     pub xdg_activation_state: XdgActivationState,
@@ -577,6 +579,8 @@ impl AquaWM {
             dmabuf_state,
             dmabuf_global: None,
             dmabuf_formats: None,
+            dmabuf_render_formats: None,
+            dmabuf_main_device: None,
             viewporter_state,
             fractional_scale_state,
             xdg_activation_state,
@@ -653,12 +657,19 @@ impl AquaWM {
 
     /// Advertise the renderer's dmabuf formats through linux-dmabuf-v1.
     /// Called once by each backend after its renderer exists.
-    pub fn enable_dmabuf(&mut self, formats: FormatSet) {
+    pub fn enable_dmabuf(
+        &mut self,
+        formats: FormatSet,
+        render_formats: FormatSet,
+        main_device: Option<u64>,
+    ) {
+        self.dmabuf_main_device = main_device;
         if self.dmabuf_global.is_some() || formats.indexset().is_empty() {
             return;
         }
         let formats_vec: Vec<_> = formats.iter().copied().collect();
         self.dmabuf_formats = Some(formats);
+        self.dmabuf_render_formats = Some(render_formats);
         let global = self
             .dmabuf_state
             .create_global::<Self>(&self.display_handle, formats_vec);
