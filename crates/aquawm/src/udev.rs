@@ -19,7 +19,7 @@ use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::session::libseat::LibSeatSession;
 use smithay::backend::session::{Event as SessionEvent, Session};
 use smithay::backend::udev::{UdevBackend, UdevEvent};
-use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
+use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
 use smithay::reexports::calloop::EventLoop;
 use smithay::reexports::drm::control::{Device as _, ModeTypeFlags, connector, crtc};
 use smithay::reexports::input::{DeviceCapability, Libinput};
@@ -333,10 +333,11 @@ fn create_and_store_hardware(
     );
     let _global = output.create_global::<AquaWM>(&data.state.display_handle);
     output.set_preferred(wl_mode);
+    let initial_scale = data.state.config.output_scale(&name) as f64;
     output.change_current_state(
         Some(wl_mode),
         Some(Transform::Normal),
-        None,
+        Some(Scale::Fractional(initial_scale)),
         Some((0, 0).into()),
     );
 
@@ -353,6 +354,7 @@ fn create_and_store_hardware(
     let old_output = std::mem::replace(&mut data.state.output, output.clone());
     data.state.space.unmap_output(&old_output);
     data.state.space.map_output(&output, (0, 0));
+    data.state.sync_output_scale();
     data.state.arrange();
 
     data.hardware = Some(HardwareBackend {
@@ -432,10 +434,11 @@ pub fn sync_output_mode(data: &mut CalloopData) {
                 "output {}: applied mode {}x{}@{} mHz",
                 hw.connector_name, desired.width, desired.height, desired.refresh_mhz
             );
+            let scale = data.state.config.output_scale(&hw.connector_name) as f64;
             data.state.output.change_current_state(
                 Some(wl_mode),
                 Some(Transform::Normal),
-                None,
+                Some(Scale::Fractional(scale)),
                 None,
             );
             data.state.shaders.rounded = None;
@@ -519,7 +522,11 @@ pub(crate) fn render_hardware(data: &mut CalloopData) {
     let Some(mode) = state.output.current_mode() else {
         return;
     };
-    let logical_size: Size<i32, Logical> = (mode.size.w, mode.size.h).into();
+    let logical_size: Size<i32, Logical> = state
+        .space
+        .output_geometry(&state.output)
+        .map(|geo| geo.size)
+        .unwrap_or_else(|| (mode.size.w, mode.size.h).into());
     state.ensure_warnbar(logical_size.w);
 
     // VRR: 0 off, 1 always, 2 fullscreen-only. Only commit on intent changes.
@@ -634,6 +641,7 @@ mod tests {
             width: 2560,
             height: 1440,
             refresh: 144.0,
+            scale: 0.0,
         }];
         assert_eq!(choose_mode_index(&modes, &cfg, "DP-1"), 1);
         // Omitted refresh picks the closest (60 Hz exact here): both match w/h, closest to preferred refresh.
@@ -642,6 +650,7 @@ mod tests {
             width: 2560,
             height: 1440,
             refresh: 0.0,
+            scale: 0.0,
         }];
         assert_eq!(choose_mode_index(&modes, &cfg, "DP-1"), 2);
         // Wildcard applies when no exact connector entry exists.
@@ -650,6 +659,7 @@ mod tests {
             width: 2560,
             height: 1440,
             refresh: 143.9,
+            scale: 0.0,
         }];
         assert_eq!(choose_mode_index(&modes, &cfg, "HDMI-A-1"), 1);
         // Exact match wins over wildcard regardless of order.
@@ -659,12 +669,14 @@ mod tests {
                 width: 2560,
                 height: 1440,
                 refresh: 144.0,
+                scale: 0.0,
             },
             OutputMode {
                 name: "DP-1".into(),
                 width: 1920,
                 height: 1080,
                 refresh: 60.0,
+                scale: 0.0,
             },
         ];
         assert_eq!(choose_mode_index(&modes, &cfg, "DP-1"), 0);
@@ -674,6 +686,7 @@ mod tests {
             width: 800,
             height: 600,
             refresh: 60.0,
+            scale: 0.0,
         }];
         assert_eq!(choose_mode_index(&modes, &cfg, "DP-1"), 0);
     }

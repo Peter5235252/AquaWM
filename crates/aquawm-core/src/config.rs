@@ -29,6 +29,8 @@ pub struct OutputMode {
     pub height: i32,
     /// Refresh rate in Hz.
     pub refresh: f32,
+    /// Logical-to-physical scale factor (0.5..=4.0). Zero/omitted = 1.0.
+    pub scale: f32,
 }
 
 /// xkb rule names applied to every keyboard.
@@ -276,6 +278,25 @@ fn clamp_finite(value: f32, lo: f32, hi: f32, fallback: f32) -> f32 {
 }
 
 impl Config {
+    /// Scale factor for a connector: exact name match wins, then the first
+    /// wildcard (empty name) entry, otherwise 1.0.
+    pub fn output_scale(&self, connector: &str) -> f32 {
+        let normalize = |value: f32| {
+            if !value.is_finite() || value <= 0.0 {
+                1.0
+            } else {
+                value.clamp(0.5, 4.0)
+            }
+        };
+        if let Some(out) = self.outputs.iter().find(|o| o.name == connector) {
+            return normalize(out.scale);
+        }
+        if let Some(out) = self.outputs.iter().find(|o| o.name.is_empty()) {
+            return normalize(out.scale);
+        }
+        1.0
+    }
+
     /// Validate and clamp a snapshot. Semantic errors (bad keybinding
     /// modifiers/keys/actions, bad rule workspace) reject the whole snapshot
     /// with a list of messages; numeric ranges are clamped like the original
@@ -298,6 +319,11 @@ impl Config {
             if !out.refresh.is_finite() || out.refresh < 0.0 {
                 out.refresh = 0.0;
             }
+            out.scale = if !out.scale.is_finite() || out.scale <= 0.0 {
+                1.0
+            } else {
+                out.scale.clamp(0.5, 4.0)
+            };
         }
         for (i, key) in self.bindings.iter().enumerate() {
             if let Err(e) = parse_mods(&key.mods) {
@@ -582,7 +608,7 @@ mod tests {
             "split_ratio": 0.0,
             "vrr": 9,
             "terminal": "",
-            "outputs": [{"name": "DP-1", "width": -5, "height": 1440, "refresh": -1}],
+            "outputs": [{"name": "DP-1", "width": -5, "height": 1440, "refresh": -1, "scale": 99}],
             "bindings": [],
             "decorations": {"corner_radius": 500, "border_width": 99},
             "animations": {"duration_ms": 99999},
@@ -604,6 +630,7 @@ mod tests {
         assert_eq!(cfg.outputs.len(), 1);
         assert_eq!(cfg.outputs[0].width, 0);
         assert_eq!(cfg.outputs[0].refresh, 0.0);
+        assert_eq!(cfg.outputs[0].scale, 4.0);
         assert!(cfg.bindings.is_empty());
         assert_eq!(cfg.decorations.corner_radius, 64);
         assert_eq!(cfg.decorations.border_width, 16);
@@ -701,6 +728,19 @@ mod tests {
                 && Action::known_builtin_name("swap-next")
                 && Action::known_builtin_name("layout")
         );
+    }
+
+    #[test]
+    fn output_scale_exact_wildcard_and_default() {
+        let cfg: Config = serde_json::from_str(
+            r#"{"outputs":[{"name":"","scale":1.5},{"name":"DP-1","scale":2.0}]}"#,
+        )
+        .unwrap();
+        let cfg = cfg.validate().unwrap();
+        assert_eq!(cfg.output_scale("DP-1"), 2.0);
+        assert_eq!(cfg.output_scale("HDMI-A-1"), 1.5);
+        let empty = Config::default();
+        assert_eq!(empty.output_scale("DP-1"), 1.0);
     }
 
     #[test]

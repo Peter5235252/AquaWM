@@ -80,9 +80,13 @@ configuration protocol, plus a built-in effects/decorations pipeline.
     transitions; curves `linear`, `ease-out`, `ease-in-out` and `spring`;
   - outputs and lifecycle: DRM fixed modes from `config.outputs` (listed modes
     preferred, exact connector name then wildcard, omitted fields fall back to
-    preferred; unknown modes fall back to preferred), VRR toggling (`vrr = 1`
-    always, `2` fullscreen-only), session pause/activate handling, and clean
-    SIGINT/SIGTERM shutdown with socket cleanup.
+    preferred; unknown modes fall back to preferred), per-output scale factor
+    (`outputs[].scale`, 0.5..=4.0 including fractional values) with layout in
+    logical coordinates and physical-pixel render targets/offscreen effects,
+    window textures, cursors and screen capture, fractional-scale propagation
+    to clients, VRR toggling (`vrr = 1` always, `2` fullscreen-only), session
+    pause/activate handling, and clean SIGINT/SIGTERM shutdown with socket
+    cleanup.
 - `examples/` — config programs in Python (`config.py`, `config.sh`), a raw
   JSON snapshot (`config.json`), and a Rust example in
   `crates/aquawm-proto/examples/rust_config.rs`.
@@ -116,6 +120,8 @@ over newline-delimited JSON.
   `reload_requested`, `binding_pressed`, `shutdown`.
 - State snapshots include `x11_display` once XWayland is ready, plus
   `maximized`/`sticky` per window and the active workspace's layout.
+- Output entries accept `name`, `width`, `height`, `refresh` and `scale`
+  (empty name is a wildcard; exact connector name wins over wildcard).
 - Rules accept `floating`, `workspace`, `fullscreen`, `maximized`, `sticky`,
   `opacity`, and `border_color`; `match` fields support `ignore_case` and
   `match_mode` (`substring`, `exact`, `glob` with `*`/`?`).
@@ -183,10 +189,9 @@ NixOS: `nix develop`, `nix build`, or import `nixosModules.aquawm` and set
 - XWayland is spawned eagerly at startup (idle until an X11 client connects)
   unless `--no-xwayland` is passed; true lazy spawn on first X connection is
   not implemented.
-- Fractional-scale/viewporter globals are advertised but the compositor still
-  drives a single logical scale of 1.0 (no scaling config/HiDPI layout yet);
-  linux-dmabuf exposes a v3 format global without v4 per-surface feedback.
-- Screen capture supports `wl_shm` buffers only (no linux-dmabuf capture);
+- linux-dmabuf exposes a v3 format global without v4 per-surface feedback;
+  screen capture buffers are wl_shm only.
+- Screen capture supports `wl_shm` buffers only (no linux-dmabuf capture).
   X11 drag-and-drop (XDnD) is not bridged to Wayland DnD. Gamma control is
   applied on DRM hardware and accepted as a no-op on winit. Tablet pad
   buttons/ring/strip and LEDs are not implemented yet (tablet tools and

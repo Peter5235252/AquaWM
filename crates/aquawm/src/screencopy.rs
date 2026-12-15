@@ -61,9 +61,21 @@ fn clipped_region(
     Rectangle::new((x0, y0).into(), ((x1 - x0).max(0), (y1 - y0).max(0)).into())
 }
 
-fn send_shm_buffer_event(frame: &ZwlrScreencopyFrameV1, region: Rectangle<i32, Logical>) {
-    let width = region.size.w.max(0) as u32;
-    let height = region.size.h.max(0) as u32;
+fn send_shm_buffer_event(
+    state: &AquaWM,
+    frame: &ZwlrScreencopyFrameV1,
+    region: Rectangle<i32, Logical>,
+) {
+    let logical = output_size(state);
+    let (phys_w, phys_h) = state
+        .output
+        .current_mode()
+        .map(|mode| (mode.size.w.max(1), mode.size.h.max(1)))
+        .unwrap_or((logical.w.max(1), logical.h.max(1)));
+    let ratio_x = phys_w as f64 / logical.w.max(1) as f64;
+    let ratio_y = phys_h as f64 / logical.h.max(1) as f64;
+    let width = (region.size.w as f64 * ratio_x).round().max(0.0) as u32;
+    let height = (region.size.h as f64 * ratio_y).round().max(0.0) as u32;
     frame.buffer(
         wl_shm::Format::Argb8888,
         width,
@@ -118,7 +130,7 @@ impl Dispatch<ZwlrScreencopyManagerV1, (), AquaWM> for ScreencopyState {
                         used: AtomicBool::new(false),
                     },
                 );
-                send_shm_buffer_event(&frame, region);
+                send_shm_buffer_event(state, &frame, region);
             }
             zwlr_screencopy_manager_v1::Request::CaptureOutputRegion {
                 frame,
@@ -139,7 +151,7 @@ impl Dispatch<ZwlrScreencopyManagerV1, (), AquaWM> for ScreencopyState {
                         used: AtomicBool::new(false),
                     },
                 );
-                send_shm_buffer_event(&frame, region);
+                send_shm_buffer_event(state, &frame, region);
                 if region.size.w <= 0 || region.size.h <= 0 {
                     frame.failed();
                 }
@@ -234,11 +246,11 @@ pub fn finish_capture_timeout() -> (u32, u32, u32) {
 }
 
 /// Emit the timestamped success events for a completed frame.
-pub fn finish_capture(pending: &PendingScreencopy, region: Rectangle<i32, Logical>) {
+pub fn finish_capture(pending: &PendingScreencopy, width: i32, height: i32) {
     if pending.with_damage {
         pending
             .frame
-            .damage(0, 0, region.size.w as u32, region.size.h as u32);
+            .damage(0, 0, width.max(0) as u32, height.max(0) as u32);
     }
     pending
         .frame

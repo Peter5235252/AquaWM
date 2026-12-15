@@ -33,7 +33,7 @@ use smithay::desktop::{
 };
 use smithay::input::keyboard::{ModifiersState, XkbConfig, xkb};
 use smithay::input::{Seat, SeatState};
-use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
+use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
 use smithay::reexports::calloop::channel;
 use smithay::reexports::calloop::{EventLoop, LoopHandle, LoopSignal};
 use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
@@ -45,7 +45,7 @@ use smithay::wayland::compositor::{CompositorState, get_parent, is_sync_subsurfa
 use smithay::wayland::cursor_shape::CursorShapeManagerState;
 use smithay::wayland::dmabuf::{DmabufGlobal, DmabufState};
 use smithay::wayland::foreign_toplevel_list::{ForeignToplevelHandle, ForeignToplevelListState};
-use smithay::wayland::fractional_scale::FractionalScaleManagerState;
+use smithay::wayland::fractional_scale::{FractionalScaleManagerState, with_fractional_scale};
 use smithay::wayland::idle_inhibit::IdleInhibitManagerState;
 use smithay::wayland::input_method::{InputMethodManagerState, PopupSurface};
 use smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState;
@@ -719,6 +719,51 @@ impl AquaWM {
             area.h -= WARN_BAR_HEIGHT;
         }
         Some(area)
+    }
+
+    /// Push the currently configured output scale to fractional-scale clients
+    /// on every known toplevel/layer surface.
+    pub fn update_surface_scales(&mut self) {
+        let scale = self.output.current_scale().fractional_scale();
+        let mut surfaces: Vec<WlSurface> = Vec::new();
+        for view in &self.views {
+            if let Some(surface) = view.window.wl_surface() {
+                surfaces.push(surface.into_owned());
+            }
+        }
+        {
+            let map = layer_map_for_output(&self.output);
+            for layer in map.layers() {
+                surfaces.push(layer.wl_surface().clone());
+            }
+        }
+        for surface in surfaces {
+            if !surface.alive() {
+                continue;
+            }
+            with_states(&surface, |states| {
+                with_fractional_scale(states, |fs| fs.set_preferred_scale(scale));
+            });
+        }
+    }
+
+    /// Apply the configured scale for the output. Returns true if it changed.
+    pub fn sync_output_scale(&mut self) -> bool {
+        let name = self.output.name();
+        let desired = self.config.output_scale(&name) as f64;
+        let current = self.output.current_scale().fractional_scale();
+        if (current - desired).abs() < 1e-4 {
+            self.update_surface_scales();
+            return false;
+        }
+        self.output
+            .change_current_state(None, None, Some(Scale::Fractional(desired)), None);
+        debug!(current, desired, rect = ?self.output_rect(), "output scale changed");
+        layer_map_for_output(&self.output).arrange();
+        self.update_surface_scales();
+        self.warnbar.key = None;
+        self.arrange();
+        true
     }
 
     pub fn warn_bar_active(&self) -> bool {
@@ -1740,6 +1785,7 @@ impl AquaWM {
             }
         }
         self.compiled_bindings = compile_bindings(&self.config);
+        self.sync_output_scale();
         self.wallpaper.tried_path.clear();
         self.warnbar.key = None;
         if !self.config.animations.enabled || !self.config.animations.window_close {

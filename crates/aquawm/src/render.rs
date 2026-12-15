@@ -389,6 +389,7 @@ fn render_slices_to_texture<E: RenderElement<GlesRenderer>>(
     parts: &[&[E]],
     clear: [f32; 4],
     existing: Option<GlesTexture>,
+    scale: Scale<f64>,
 ) -> Result<GlesTexture, GlesError> {
     let buf_size = Size::<i32, BufferCoord>::from((size.w.max(1), size.h.max(1)));
     let mut texture = match existing {
@@ -406,7 +407,10 @@ fn render_slices_to_texture<E: RenderElement<GlesRenderer>>(
         for part in parts {
             for el in *part {
                 let src = el.src();
-                let dst = el.geometry(Scale::from(1.0));
+                let dst = el.geometry(scale);
+                if dst.size.w <= 0 || dst.size.h <= 0 {
+                    continue;
+                }
                 RenderElement::<GlesRenderer>::draw(el, &mut frame, src, dst, &[full], &[])?;
             }
         }
@@ -426,8 +430,9 @@ fn render_parts_to_texture(
     parts: &[&[OutputElement]],
     clear: [f32; 4],
     existing: Option<GlesTexture>,
+    scale: Scale<f64>,
 ) -> Result<GlesTexture, GlesError> {
-    render_slices_to_texture(renderer, size, parts, clear, existing)
+    render_slices_to_texture(renderer, size, parts, clear, existing, scale)
 }
 
 fn render_elements_to_texture_reusing<E: RenderElement<GlesRenderer>>(
@@ -436,8 +441,9 @@ fn render_elements_to_texture_reusing<E: RenderElement<GlesRenderer>>(
     elements: &[E],
     clear: [f32; 4],
     existing: Option<GlesTexture>,
+    scale: Scale<f64>,
 ) -> Result<GlesTexture, GlesError> {
-    render_slices_to_texture(renderer, size, &[elements], clear, existing)
+    render_slices_to_texture(renderer, size, &[elements], clear, existing, scale)
 }
 
 fn render_texture_pass(
@@ -567,13 +573,9 @@ fn render_layer_group(
 fn copy_capture_to_buffer(
     renderer: &mut GlesRenderer,
     texture: &GlesTexture,
-    region: Rectangle<i32, Logical>,
+    read_region: Rectangle<i32, BufferCoord>,
     buffer: &smithay::reexports::wayland_server::protocol::wl_buffer::WlBuffer,
-) -> Result<(), String> {
-    let read_region = Rectangle::<i32, BufferCoord>::new(
-        (region.loc.x, region.loc.y).into(),
-        (region.size.w, region.size.h).into(),
-    );
+) -> Result<(i32, i32), String> {
     let mapping = renderer
         .copy_texture(texture, read_region, Fourcc::Argb8888)
         .map_err(|e| format!("readback failed: {e}"))?;
@@ -585,31 +587,34 @@ fn copy_capture_to_buffer(
         Err(e) => Err(format!("map failed: {e}")),
     };
     drop(mapping);
-    result
+    result.map(|()| (width as i32, height as i32))
 }
 
 fn capture_snapshot(
     renderer: &mut GlesRenderer,
-    output_size: Size<i32, Logical>,
+    physical_size: Size<i32, Physical>,
     elements: &[OutputElement],
+    scale: Scale<f64>,
 ) -> Result<GlesTexture, GlesError> {
-    let phys_size = Size::<i32, Physical>::from((output_size.w.max(1), output_size.h.max(1)));
     render_parts_to_texture(
         renderer,
-        phys_size,
+        physical_size,
         &[elements],
         [0.055, 0.065, 0.09, 1.0],
         None,
+        scale,
     )
 }
 
 fn process_screencopies(
     renderer: &mut GlesRenderer,
     output_size: Size<i32, Logical>,
+    physical_size: Size<i32, Physical>,
     elements: &[OutputElement],
+    scale: Scale<f64>,
     captures: Vec<PendingScreencopy>,
 ) {
-    let texture = match capture_snapshot(renderer, output_size, elements) {
+    let texture = match capture_snapshot(renderer, physical_size, elements, scale) {
         Ok(texture) => texture,
         Err(e) => {
             tracing::warn!("screencopy offscreen render failed: {e}");
@@ -633,8 +638,22 @@ fn process_screencopies(
             pending.frame.failed();
             continue;
         };
-        match copy_capture_to_buffer(renderer, &texture, region, &pending.buffer) {
-            Ok(()) => finish_capture(&pending, region),
+        let ratio_x = physical_size.w as f64 / output_size.w.max(1) as f64;
+        let ratio_y = physical_size.h as f64 / output_size.h.max(1) as f64;
+        let read_region = Rectangle::<i32, BufferCoord>::new(
+            (
+                (region.loc.x as f64 * ratio_x).round() as i32,
+                (region.loc.y as f64 * ratio_y).round() as i32,
+            )
+                .into(),
+            (
+                (region.size.w as f64 * ratio_x).round().max(1.0) as i32,
+                (region.size.h as f64 * ratio_y).round().max(1.0) as i32,
+            )
+                .into(),
+        );
+        match copy_capture_to_buffer(renderer, &texture, read_region, &pending.buffer) {
+            Ok((w, h)) => finish_capture(&pending, w, h),
             Err(e) => {
                 tracing::warn!("screencopy buffer write failed: {e}");
                 pending.frame.failed();
@@ -645,11 +664,13 @@ fn process_screencopies(
 
 fn process_ext_captures(
     renderer: &mut GlesRenderer,
-    output_size: Size<i32, Logical>,
+    _output_size: Size<i32, Logical>,
+    physical_size: Size<i32, Physical>,
     elements: &[OutputElement],
+    scale: Scale<f64>,
     captures: Vec<PendingExtCapture>,
 ) {
-    let texture = match capture_snapshot(renderer, output_size, elements) {
+    let texture = match capture_snapshot(renderer, physical_size, elements, scale) {
         Ok(texture) => texture,
         Err(e) => {
             tracing::warn!("image-copy capture offscreen render failed: {e}");
@@ -661,7 +682,10 @@ fn process_ext_captures(
             return;
         }
     };
-    let region = Rectangle::<i32, Logical>::from_size(output_size);
+    let read_region = Rectangle::<i32, BufferCoord>::new(
+        (0, 0).into(),
+        (physical_size.w, physical_size.h).into(),
+    );
     for pending in captures {
         if !pending.frame.is_alive() {
             continue;
@@ -670,8 +694,8 @@ fn process_ext_captures(
             fail_ext_capture(&pending);
             continue;
         }
-        match copy_capture_to_buffer(renderer, &texture, region, &pending.buffer) {
-            Ok(()) => finish_ext_capture(&pending, region.size.w, region.size.h),
+        match copy_capture_to_buffer(renderer, &texture, read_region, &pending.buffer) {
+            Ok(_) => finish_ext_capture(&pending, physical_size.w, physical_size.h),
             Err(e) => {
                 tracing::warn!("image-copy capture buffer write failed: {e}");
                 fail_ext_capture(&pending);
@@ -689,6 +713,24 @@ pub fn build_output_elements(
     let mut elements: Vec<OutputElement> = Vec::new();
     let scale_val = state.output.current_scale().fractional_scale();
     let scale = Scale::from(scale_val);
+    let physical_size: Size<i32, Physical> = state
+        .output
+        .current_mode()
+        .map(|mode| (mode.size.w.max(1), mode.size.h.max(1)).into())
+        .unwrap_or_else(|| {
+            (
+                (output_size.w as f64 * scale_val).ceil().max(1.0) as i32,
+                (output_size.h as f64 * scale_val).ceil().max(1.0) as i32,
+            )
+                .into()
+        });
+    let phys_rect = |x: i32, y: i32, w: i32, h: i32| -> Rectangle<i32, Physical> {
+        let x0 = (x as f64 * scale_val).round() as i32;
+        let y0 = (y as f64 * scale_val).round() as i32;
+        let x1 = ((x + w) as f64 * scale_val).round() as i32;
+        let y1 = ((y + h) as f64 * scale_val).round() as i32;
+        Rectangle::new((x0, y0).into(), ((x1 - x0).max(1), (y1 - y0).max(1)).into())
+    };
     let opacity = state.config.effects.window_opacity.clamp(0.1, 1.0);
     let inactive_opacity = state.config.effects.inactive_opacity.clamp(0.1, 1.0);
     let deco = state.config.decorations.clone();
@@ -759,7 +801,7 @@ pub fn build_output_elements(
             && effective_opacity(v) < 0.999
     });
     if let Some((down, up)) = blur_programs {
-        let phys_size = Size::<i32, Physical>::from((output_size.w, output_size.h));
+        let phys_size = physical_size;
         let mut opaque_backdrop: Vec<OutputElement> = Vec::new();
         if has_translucent {
             for window in state.space.elements() {
@@ -775,17 +817,11 @@ pub fn build_output_elements(
                 }
                 let geo = view.window.geometry();
                 let origin = Point::<i32, Physical>::from((
-                    view.render_x.round() as i32 - geo.loc.x,
-                    view.render_y.round() as i32 - geo.loc.y,
+                    ((view.render_x - geo.loc.x as f32) as f64 * scale_val).round() as i32,
+                    ((view.render_y - geo.loc.y as f32) as f64 * scale_val).round() as i32,
                 ));
                 let els: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
-                    AsRenderElements::render_elements(
-                        &view.window,
-                        renderer,
-                        origin,
-                        Scale::from(1.0),
-                        1.0,
-                    );
+                    AsRenderElements::render_elements(&view.window, renderer, origin, scale, 1.0);
                 opaque_backdrop.extend(els.into_iter().map(OutputElement::Surface));
             }
         }
@@ -794,8 +830,14 @@ pub fn build_output_elements(
         } else {
             vec![&background]
         };
-        match render_parts_to_texture(renderer, phys_size, &parts, [0.055, 0.065, 0.09, 1.0], None)
-        {
+        match render_parts_to_texture(
+            renderer,
+            phys_size,
+            &parts,
+            [0.055, 0.065, 0.09, 1.0],
+            None,
+            scale,
+        ) {
             Ok(tex) => match blur_texture(
                 renderer,
                 tex,
@@ -916,9 +958,11 @@ pub fn build_output_elements(
                     }
                     let x = view.render_x.round() as i32;
                     let y = view.render_y.round() as i32;
-                    let rect = Rectangle::<i32, Physical>::new(
-                        (x - spread, y + spread / 2).into(),
-                        (view.w + spread * 2, view.h + spread).into(),
+                    let rect = phys_rect(
+                        x - spread,
+                        y + spread / 2,
+                        view.w + spread * 2,
+                        view.h + spread,
                     );
                     elements.push(OutputElement::Solid(SolidColorRenderElement::new(
                         Id::new(),
@@ -943,8 +987,7 @@ pub fn build_output_elements(
     let any_fade = state.views.iter().any(|v| {
         state.is_view_on_active(v) && v.window.alive() && !v.fullscreen && v.opacity < 0.999
     });
-    let use_rounded =
-        (radius > 0 || any_fade || capture_frames) && !has_fullscreen && scale_val == 1.0;
+    let use_rounded = (radius > 0 || any_fade || capture_frames) && !has_fullscreen;
     let rounded_program = if radius > 0 {
         ensure_rounded_shader(renderer, &mut state.shaders).ok()
     } else {
@@ -1048,20 +1091,30 @@ pub fn build_output_elements(
             // the window geometry location (e.g. client-side decoration
             // margins), so align the slot origin to the window geometry.
             let geo = window.geometry();
-            let origin = Point::<i32, Physical>::from((-geo.loc.x, -geo.loc.y));
+            let origin = Point::<i32, Physical>::from((
+                (-geo.loc.x as f64 * scale_val).round() as i32,
+                (-geo.loc.y as f64 * scale_val).round() as i32,
+            ));
             let win_elems: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
-                AsRenderElements::render_elements(&window, renderer, origin, Scale::from(1.0), 1.0);
-            let phys = Size::<i32, Physical>::from((w, h));
-            let reusable = state.views[idx]
-                .last_frame
-                .take()
-                .and_then(|frame| (frame.w == w && frame.h == h).then_some(frame.texture));
+                AsRenderElements::render_elements(&window, renderer, origin, scale, 1.0);
+            let phys = Size::<i32, Physical>::from((
+                (w as f64 * scale_val).round().max(1.0) as i32,
+                (h as f64 * scale_val).round().max(1.0) as i32,
+            ));
+            let reusable = state.views[idx].last_frame.take().and_then(|frame| {
+                (frame.w == w
+                    && frame.h == h
+                    && frame.texture.size().w == phys.w
+                    && frame.texture.size().h == phys.h)
+                    .then_some(frame.texture)
+            });
             let tex = match render_elements_to_texture_reusing(
                 renderer,
                 phys,
                 &win_elems,
                 [0.0, 0.0, 0.0, 0.0],
                 reusable,
+                scale,
             ) {
                 Ok(tex) => tex,
                 Err(e) => {
@@ -1079,7 +1132,7 @@ pub fn build_output_elements(
             let buffer = TextureBuffer::from_texture(renderer, tex, 1, Transform::Normal, None);
             let elem_alpha = (opacity * view_opacity).clamp(0.0, 1.0);
             let inner = TextureRenderElement::from_texture_buffer(
-                Point::<f64, Physical>::from((x as f64, y as f64)),
+                Point::<f64, Physical>::from((x as f64 * scale_val, y as f64 * scale_val)),
                 &buffer,
                 Some(elem_alpha),
                 None,
@@ -1091,8 +1144,11 @@ pub fn build_output_elements(
                     continue;
                 };
                 let uniforms = vec![
-                    Uniform::new("size", UniformValue::_2f(w as f32, h as f32)),
-                    Uniform::new("radius", UniformValue::_1f(radius as f32)),
+                    Uniform::new("size", UniformValue::_2f(phys.w as f32, phys.h as f32)),
+                    Uniform::new(
+                        "radius",
+                        UniformValue::_1f(radius as f32 * scale_val as f32),
+                    ),
                 ];
                 let shader = TextureShaderElement::new(inner, program, uniforms);
                 elements.push(OutputElement::Shader(shader));
@@ -1127,10 +1183,10 @@ pub fn build_output_elements(
                 let y = view.render_y.round() as i32;
                 let (w, h) = (view.w, view.h);
                 for strip in [
-                    Rectangle::<i32, Physical>::new((x, y).into(), (w, bw).into()),
-                    Rectangle::<i32, Physical>::new((x, y + h - bw).into(), (w, bw).into()),
-                    Rectangle::<i32, Physical>::new((x, y).into(), (bw, h).into()),
-                    Rectangle::<i32, Physical>::new((x + w - bw, y).into(), (bw, h).into()),
+                    phys_rect(x, y, w, bw),
+                    phys_rect(x, y + h - bw, w, bw),
+                    phys_rect(x, y, bw, h),
+                    phys_rect(x + w - bw, y, bw, h),
                 ] {
                     elements.push(OutputElement::Solid(SolidColorRenderElement::new(
                         Id::new(),
@@ -1176,10 +1232,10 @@ pub fn build_output_elements(
                 let y = view.render_y.round() as i32;
                 let (w, h) = (view.w, view.h);
                 let strips = [
-                    Rectangle::<i32, Physical>::new((x, y).into(), (w, bw).into()),
-                    Rectangle::<i32, Physical>::new((x, y + h - bw).into(), (w, bw).into()),
-                    Rectangle::<i32, Physical>::new((x, y).into(), (bw, h).into()),
-                    Rectangle::<i32, Physical>::new((x + w - bw, y).into(), (bw, h).into()),
+                    phys_rect(x, y, w, bw),
+                    phys_rect(x, y + h - bw, w, bw),
+                    phys_rect(x, y, bw, h),
+                    phys_rect(x + w - bw, y, bw, h),
                 ];
                 for strip in strips {
                     elements.push(OutputElement::Solid(SolidColorRenderElement::new(
@@ -1210,7 +1266,10 @@ pub fn build_output_elements(
             );
             let alpha = (opacity * ghost.opacity).clamp(0.0, 1.0);
             let inner = TextureRenderElement::from_texture_buffer(
-                Point::<f64, Physical>::from((ghost.x as f64, ghost.y as f64)),
+                Point::<f64, Physical>::from((
+                    ghost.x as f64 * scale_val,
+                    ghost.y as f64 * scale_val,
+                )),
                 &buffer,
                 Some(alpha),
                 None,
@@ -1221,8 +1280,17 @@ pub fn build_output_elements(
                 && let Some(program) = ghost_program.clone()
             {
                 let uniforms = vec![
-                    Uniform::new("size", UniformValue::_2f(ghost.w as f32, ghost.h as f32)),
-                    Uniform::new("radius", UniformValue::_1f(ghost.radius as f32)),
+                    Uniform::new(
+                        "size",
+                        UniformValue::_2f(
+                            ghost.w as f32 * scale_val as f32,
+                            ghost.h as f32 * scale_val as f32,
+                        ),
+                    ),
+                    Uniform::new(
+                        "radius",
+                        UniformValue::_1f(ghost.radius as f32 * scale_val as f32),
+                    ),
                 ];
                 let shader = TextureShaderElement::new(inner, program, uniforms);
                 elements.push(OutputElement::Shader(shader));
@@ -1281,7 +1349,7 @@ pub fn build_output_elements(
     if state.locked {
         let full = Rectangle::<i32, Physical>::new(
             (0, 0).into(),
-            (output_size.w.max(1), output_size.h.max(1)).into(),
+            (physical_size.w.max(1), physical_size.h.max(1)).into(),
         );
         elements.push(OutputElement::Solid(SolidColorRenderElement::new(
             Id::new(),
@@ -1315,7 +1383,14 @@ pub fn build_output_elements(
         let (without_cursor, with_cursor): (Vec<_>, Vec<_>) =
             captures.into_iter().partition(|c| !c.overlay_cursor);
         if !without_cursor.is_empty() {
-            process_screencopies(renderer, output_size, &elements, without_cursor);
+            process_screencopies(
+                renderer,
+                output_size,
+                physical_size,
+                &elements,
+                scale,
+                without_cursor,
+            );
         }
         overlay_captures = with_cursor;
     }
@@ -1325,7 +1400,14 @@ pub fn build_output_elements(
         let (without_cursor, with_cursor): (Vec<_>, Vec<_>) =
             captures.into_iter().partition(|c| !c.paint_cursors);
         if !without_cursor.is_empty() {
-            process_ext_captures(renderer, output_size, &elements, without_cursor);
+            process_ext_captures(
+                renderer,
+                output_size,
+                physical_size,
+                &elements,
+                scale,
+                without_cursor,
+            );
         }
         ext_overlay_captures = with_cursor;
     }
@@ -1370,7 +1452,7 @@ pub fn build_output_elements(
                 &state.cursor_buffer,
                 None,
                 None,
-                None,
+                Some(Size::from((11, 18))),
                 Kind::Cursor,
             ) {
                 elements.push(OutputElement::Memory(el));
@@ -1379,10 +1461,24 @@ pub fn build_output_elements(
     }
 
     if !overlay_captures.is_empty() {
-        process_screencopies(renderer, output_size, &elements, overlay_captures);
+        process_screencopies(
+            renderer,
+            output_size,
+            physical_size,
+            &elements,
+            scale,
+            overlay_captures,
+        );
     }
     if !ext_overlay_captures.is_empty() {
-        process_ext_captures(renderer, output_size, &elements, ext_overlay_captures);
+        process_ext_captures(
+            renderer,
+            output_size,
+            physical_size,
+            &elements,
+            scale,
+            ext_overlay_captures,
+        );
     }
 
     // Smithay's damage tracker expects render elements in front-to-back

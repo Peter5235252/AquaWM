@@ -42,6 +42,7 @@ pub fn init_winit(
     state
         .output
         .change_current_state(Some(mode), Some(Transform::Flipped180), None, None);
+    state.sync_output_scale();
     state.space.map_output(&state.output, (0, 0));
     state.arrange();
     let mut damage_tracker = OutputDamageTracker::from_output(&state.output);
@@ -70,7 +71,11 @@ pub fn init_winit(
                 WinitEvent::Redraw => {
                     let window_size = backend.window_size();
                     let damage = Rectangle::from_size(window_size);
-                    let logical_size: Size<i32, Logical> = (window_size.w, window_size.h).into();
+                    let logical_size: Size<i32, Logical> = state
+                        .space
+                        .output_geometry(&state.output)
+                        .map(|geo| geo.size)
+                        .unwrap_or_else(|| (window_size.w, window_size.h).into());
                     state.tick_animations();
                     state.ensure_wallpaper();
                     state.ensure_warnbar(logical_size.w);
