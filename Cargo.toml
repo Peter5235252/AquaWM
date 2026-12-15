@@ -1,0 +1,33 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/aquawm-core",
+    "crates/aquawm-proto",
+    "crates/aquawm-config",
+    "crates/aquawm-ctl",
+    "crates/aquawm",
+    "crates/aquawm-egl",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.85"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+aquawm-core = { path = "crates/aquawm-core" }
+aquawm-proto = { path = "crates/aquawm-proto" }
+aquawm-config = { path = "crates/aquawm-config" }
+aquawm-egl = { path = "crates/aquawm-egl" }
+notify = "8"
+clap = { version = "4", features = ["derive"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

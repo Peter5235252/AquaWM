@@ -1,0 +1,20 @@
+[package]
+name = "aquawm-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+fontdb = "0.24"
+fontdue = "0.9"
+xkbcommon = "0.8"
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,1901 @@
+//! Core compositor state: views/tiling, configuration application, protocol
+//! request dispatch, and action handling.
+
+use aquawm_config::{
+    ClientId, ConfigProgram, ReloadSource, ServiceEvent, ServiceHandle, ServiceOptions,
+    validate_apply_params,
+};
+use aquawm_core::config::resolve_wallpaper_path;
+use aquawm_core::font::render_warnbar_pixels;
+use aquawm_core::image::decode_image;
+use aquawm_core::rules::rule_matches;
+use aquawm_core::tiling::{self, Layout};
+use aquawm_core::warnbar::{WARN_BAR_HEIGHT, warn_bar_message};
+use aquawm_core::{Action, Config, Rect};
+use aquawm_proto::{
+    self as proto, ActionParams, ApplyConfigResult, Event, OutputState, RpcError, StateSnapshot,
+    WindowState, error_codes, method,
+};
+use serde_json::Value;
+use smithay::backend::allocator::Fourcc;
+use smithay::backend::renderer::element::memory::MemoryRenderBuffer;
+use smithay::desktop::{
+    LayerSurface as DesktopLayerSurface, PopupManager, Space, Window, WindowSurfaceType,
+    layer_map_for_output,
+};
+use smithay::input::keyboard::{ModifiersState, XkbConfig, xkb};
+use smithay::input::{Seat, SeatState};
+use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
+use smithay::reexports::calloop::channel;
+use smithay::reexports::calloop::{EventLoop, LoopSignal};
+use smithay::reexports::wayland_server::DisplayHandle;
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
+use smithay::utils::{IsAlive, Logical, Point, SERIAL_COUNTER, Size, Transform};
+use smithay::wayland::compositor::{CompositorState, get_parent, is_sync_subsurface, with_states};
+use smithay::wayland::output::OutputManagerState;
+use smithay::wayland::selection::data_device::DataDeviceState;
+use smithay::wayland::selection::ext_data_control;
+use smithay::wayland::selection::primary_selection::PrimarySelectionState;
+use smithay::wayland::selection::wlr_data_control;
+use smithay::wayland::shell::wlr_layer::{
+    Layer, LayerSurface as WlrLayerSurface, LayerSurfaceData, WlrLayerShellState,
+};
+use smithay::wayland::shell::xdg::{ToplevelSurface, XdgShellState, XdgToplevelSurfaceData};
+use smithay::wayland::shm::ShmState;
+use smithay::wayland::xwayland_shell::XWaylandShellState;
+use smithay::xwayland::{X11Surface, X11Wm};
+use std::ffi::OsString;
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::time::Instant;
+use tracing::{debug, error, info, warn};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CursorStatus {
+    Hidden,
+    Default,
+    Image(smithay::input::pointer::CursorImageStatus),
+}
+
+#[derive(Debug, Clone)]
+pub struct CompiledBinding {
+    pub mods: u32,
+    pub sym: xkb::Keysym,
+    pub action: Action,
+}
+
+#[derive(Clone)]
+pub struct MoveAnim {
+    pub start: Instant,
+    pub duration_ms: u32,
+    pub from_x: f32,
+    pub from_y: f32,
+    pub to_x: f32,
+    pub to_y: f32,
+}
+
+pub struct ViewEntry {
+    pub id: u64,
+    pub window: Window,
+    pub workspace: u8,
+    pub floating: bool,
+    pub fullscreen: bool,
+    pub rule_float: bool,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub configured_size: Option<(i32, i32)>,
+    pub rules_applied: bool,
+    pub mapped_in_space: bool,
+    pub render_x: f32,
+    pub render_y: f32,
+    pub anim: Option<MoveAnim>,
+}
+
+#[derive(Default)]
+pub struct WallpaperCache {
+    pub tried_path: String,
+    pub buffer: Option<MemoryRenderBuffer>,
+    pub width: i32,
+    pub height: i32,
+}
+
+#[derive(Default)]
+pub struct WarnBarCache {
+    pub key: Option<(i32, String)>,
+    pub buffer: Option<MemoryRenderBuffer>,
+}
+
+pub struct AquaWM {
+    pub start_time: Instant,
+    pub socket_name: OsString,
+    pub display_handle: DisplayHandle,
+    pub loop_signal: LoopSignal,
+    pub space: Space<Window>,
+    pub compositor_state: CompositorState,
+    pub xdg_shell_state: XdgShellState,
+    pub shm_state: ShmState,
+    pub output_manager_state: OutputManagerState,
+    pub seat_state: SeatState<Self>,
+    pub seat: Seat<Self>,
+    pub data_device_state: DataDeviceState,
+    pub primary_selection_state: PrimarySelectionState,
+    pub wlr_data_control_state: wlr_data_control::DataControlState,
+    pub ext_data_control_state: ext_data_control::DataControlState,
+    pub layer_shell_state: WlrLayerShellState,
+    pub xwayland_shell_state: XWaylandShellState,
+    pub xwm: Option<X11Wm>,
+    pub x11_display: Option<u32>,
+    pub popups: PopupManager,
+    pub output: Output,
+    pub pointer_location: Point<f64, Logical>,
+    pub wallpaper: WallpaperCache,
+    pub warnbar: WarnBarCache,
+    pub cursor_buffer: MemoryRenderBuffer,
+
+    pub config: Config,
+    pub config_revision: u64,
+    pub config_fallback: bool,
+    pub config_path: PathBuf,
+    pub config_service: Option<ServiceHandle>,
+    pub compiled_bindings: Vec<CompiledBinding>,
+
+    pub active_workspace: u8,
+    pub views: Vec<ViewEntry>,
+    pub next_view_id: u64,
+    pub focused: Option<u64>,
+    pub cursor_status: CursorStatus,
+}
+
+fn toplevel_meta(toplevel: &ToplevelSurface) -> (String, String) {
+    with_states(toplevel.wl_surface(), |states| {
+        let data = states
+            .data_map
+            .get::<XdgToplevelSurfaceData>()
+            .unwrap()
+            .lock()
+            .unwrap();
+        (
+            data.app_id.clone().unwrap_or_default(),
+            data.title.clone().unwrap_or_default(),
+        )
+    })
+}
+
+pub fn window_meta(window: &Window) -> (String, String, Option<String>, bool) {
+    if let Some(toplevel) = window.toplevel() {
+        let (app_id, title) = toplevel_meta(toplevel);
+        return (app_id, title, None, false);
+    }
+    if let Some(x11) = window.x11_surface() {
+        let class = x11.class();
+        let title = x11.title();
+        return (class.clone(), title, Some(class), true);
+    }
+    (String::new(), String::new(), None, false)
+}
+
+fn initial_configure_sent(surface: &WlSurface) -> bool {
+    with_states(surface, |states| {
+        states
+            .data_map
+            .get::<XdgToplevelSurfaceData>()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .initial_configure_sent
+    })
+}
+
+fn compile_bindings(config: &Config) -> Vec<CompiledBinding> {
+    let mut out = Vec::new();
+    for key in &config.bindings {
+        let Ok(mods) = aquawm_core::parse_mods(&key.mods) else {
+            continue;
+        };
+        let sym = xkb::keysym_from_name(&key.key, xkb::KEYSYM_CASE_INSENSITIVE);
+        if sym == xkb::Keysym::NoSymbol {
+            continue;
+        }
+        out.push(CompiledBinding {
+            mods,
+            sym,
+            action: key.action.clone(),
+        });
+    }
+    out
+}
+
+fn spawn_detached(
+    argv: &[String],
+    env: &std::collections::BTreeMap<String, String>,
+    wayland_display: &std::ffi::OsStr,
+    x11_display: Option<u32>,
+) -> Result<(), String> {
+    if argv.is_empty() || argv[0].is_empty() {
+        return Err("empty argv".into());
+    }
+    let mut cmd = Command::new(&argv[0]);
+    cmd.args(&argv[1..])
+        .envs(env)
+        .env("WAYLAND_DISPLAY", wayland_display)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit());
+    if let Some(display) = x11_display {
+        cmd.env("DISPLAY", format!(":{display}"));
+    }
+    cmd.process_group(0);
+    cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
+impl AquaWM {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        event_loop: &mut EventLoop<crate::CalloopData>,
+        display_handle: &DisplayHandle,
+        socket_name: OsString,
+        config_program: Option<ConfigProgram>,
+        config_path: PathBuf,
+        config_socket: PathBuf,
+    ) -> Self {
+        let dh = display_handle;
+        let compositor_state = CompositorState::new::<Self>(dh);
+        let xdg_shell_state = XdgShellState::new::<Self>(dh);
+        let shm_state = ShmState::new::<Self>(dh, vec![]);
+        let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(dh);
+        let mut seat_state = SeatState::new();
+        let mut seat: Seat<Self> = seat_state.new_wl_seat(dh, "seat0");
+        seat.add_keyboard(XkbConfig::default(), 600, 25)
+            .expect("failed to add keyboard");
+        seat.add_pointer();
+        let data_device_state = DataDeviceState::new::<Self>(dh);
+        let primary_selection_state = PrimarySelectionState::new::<Self>(dh);
+        let wlr_data_control_state = wlr_data_control::DataControlState::new::<Self, _>(
+            dh,
+            Some(&primary_selection_state),
+            |_| true,
+        );
+        let ext_data_control_state = ext_data_control::DataControlState::new::<Self, _>(
+            dh,
+            Some(&primary_selection_state),
+            |_| true,
+        );
+        let layer_shell_state = WlrLayerShellState::new::<Self>(dh);
+        let xwayland_shell_state = XWaylandShellState::new::<Self>(dh);
+        let popups = PopupManager::default();
+        let (cursor_pixels, cursor_w, cursor_h) = make_default_cursor();
+        let cursor_buffer = MemoryRenderBuffer::from_slice(
+            &cursor_pixels,
+            Fourcc::Abgr8888,
+            Size::from((cursor_w, cursor_h)),
+            1,
+            Transform::Normal,
+            None,
+        );
+
+        let output = Output::new(
+            "winit".to_string(),
+            PhysicalProperties {
+                size: (0, 0).into(),
+                subpixel: Subpixel::Unknown,
+                make: "AquaWM".into(),
+                model: "Winit".into(),
+            },
+        );
+        let initial_mode = Mode {
+            size: (1280, 800).into(),
+            refresh: 60_000,
+        };
+        output.set_preferred(initial_mode);
+        output.change_current_state(
+            Some(initial_mode),
+            Some(Transform::Normal),
+            None,
+            Some((0, 0).into()),
+        );
+
+        let mut space = Space::default();
+        space.map_output(&output, (0, 0));
+
+        // Config service: main-thread events arrive through a calloop channel.
+        let (event_tx, event_channel) = channel::channel::<ServiceEvent>();
+        let loop_handle = event_loop.handle();
+        let channel_token = loop_handle
+            .insert_source(event_channel, |event, _, data: &mut crate::CalloopData| {
+                if let channel::Event::Msg(service_event) = event {
+                    data.state.on_service_event(service_event);
+                }
+            })
+            .ok();
+
+        let mut config_service = None;
+        let mut options = ServiceOptions::new(config_socket);
+        if let Some(program) = config_program {
+            options = options.with_config_program(program);
+        }
+        match options.start(move |event| {
+            let _ = event_tx.send(event);
+        }) {
+            Ok(handle) => {
+                info!(
+                    "config service listening on {}",
+                    handle.socket_path().display()
+                );
+                config_service = Some(handle);
+            }
+            Err(e) => {
+                error!("failed to start config service: {e}");
+            }
+        }
+        let _ = channel_token;
+
+        let config = Config::default();
+        let compiled_bindings = compile_bindings(&config);
+
+        Self {
+            start_time: Instant::now(),
+            socket_name,
+            display_handle: dh.clone(),
+            loop_signal: event_loop.get_signal(),
+            space,
+            compositor_state,
+            xdg_shell_state,
+            shm_state,
+            output_manager_state,
+            seat_state,
+            seat,
+            data_device_state,
+            primary_selection_state,
+            wlr_data_control_state,
+            ext_data_control_state,
+            layer_shell_state,
+            xwayland_shell_state,
+            xwm: None,
+            x11_display: None,
+            popups,
+            output,
+            pointer_location: (640.0, 400.0).into(),
+            wallpaper: WallpaperCache::default(),
+            warnbar: WarnBarCache::default(),
+            cursor_buffer,
+            config,
+            config_revision: 0,
+            config_fallback: true,
+            config_path,
+            config_service,
+            compiled_bindings,
+            active_workspace: 0,
+            views: Vec::new(),
+            next_view_id: 1,
+            focused: None,
+            cursor_status: CursorStatus::Default,
+        }
+    }
+
+    pub fn output_rect(&self) -> Option<Rect> {
+        self.space
+            .output_geometry(&self.output)
+            .map(|geo| Rect::new(geo.loc.x, geo.loc.y, geo.size.w, geo.size.h))
+    }
+
+    /// Usable area: output minus layer-shell exclusive zones and, while on
+    /// built-in defaults, the fallback warning strip.
+    pub fn usable_area(&self) -> Option<Rect> {
+        let full = self.output_rect()?;
+        let zone = {
+            let map = layer_map_for_output(&self.output);
+            map.non_exclusive_zone()
+        };
+        let mut area = Rect::new(
+            full.x + zone.loc.x,
+            full.y + zone.loc.y,
+            zone.size.w,
+            zone.size.h,
+        );
+        if self.warn_bar_active() {
+            area.y += WARN_BAR_HEIGHT;
+            area.h -= WARN_BAR_HEIGHT;
+        }
+        Some(area)
+    }
+
+    pub fn warn_bar_active(&self) -> bool {
+        self.config_fallback && self.config.autogenerated_warn
+    }
+
+    pub fn ensure_wallpaper(&mut self) {
+        let path = resolve_wallpaper_path(&self.config.wallpaper);
+        let path_str = path.to_string_lossy().into_owned();
+        if self.wallpaper.tried_path == path_str {
+            return;
+        }
+        self.wallpaper.tried_path = path_str.clone();
+        match decode_image(&path) {
+            Ok(img) => {
+                let buffer = MemoryRenderBuffer::from_slice(
+                    &img.rgba,
+                    Fourcc::Abgr8888,
+                    Size::from((img.width, img.height)),
+                    1,
+                    Transform::Normal,
+                    None,
+                );
+                self.wallpaper.width = img.width;
+                self.wallpaper.height = img.height;
+                self.wallpaper.buffer = Some(buffer);
+                info!("wallpaper: {}x{} from {}", img.width, img.height, path_str);
+            }
+            Err(e) => {
+                self.wallpaper.buffer = None;
+                self.wallpaper.width = 0;
+                self.wallpaper.height = 0;
+                if !self.config.wallpaper.is_empty() {
+                    warn!("wallpaper: {e}");
+                }
+            }
+        }
+    }
+
+    pub fn ensure_warnbar(&mut self, width: i32) {
+        if !self.warn_bar_active() || width <= 0 {
+            self.warnbar.key = None;
+            self.warnbar.buffer = None;
+            return;
+        }
+        let message = warn_bar_message(&self.config_path.display().to_string());
+        let key = (width, message.clone());
+        if self.warnbar.key.as_ref() == Some(&key) {
+            return;
+        }
+        if let Some(img) = render_warnbar_pixels(width, &message) {
+            let buffer = MemoryRenderBuffer::from_slice(
+                &img.rgba,
+                Fourcc::Abgr8888,
+                Size::from((img.width, img.height)),
+                1,
+                Transform::Normal,
+                None,
+            );
+            self.warnbar.buffer = Some(buffer);
+            self.warnbar.key = Some(key);
+        }
+    }
+
+    pub fn view_index_by_id(&self, id: u64) -> Option<usize> {
+        self.views.iter().position(|v| v.id == id)
+    }
+
+    pub fn view_index_by_surface(&self, surface: &WlSurface) -> Option<usize> {
+        self.views.iter().position(|v| {
+            v.window
+                .toplevel()
+                .map(|t| t.wl_surface() == surface)
+                .unwrap_or(false)
+        })
+    }
+
+    fn view_toplevel(&self, idx: usize) -> Option<ToplevelSurface> {
+        self.views[idx].window.toplevel().cloned()
+    }
+
+    pub fn configure_view(&mut self, idx: usize, w: i32, h: i32) {
+        let w = w.max(1);
+        let h = h.max(1);
+        if self.views[idx].configured_size == Some((w, h)) {
+            return;
+        }
+        self.views[idx].configured_size = Some((w, h));
+        if let Some(toplevel) = self.view_toplevel(idx) {
+            toplevel.with_pending_state(|state| {
+                state.size = Some(Size::from((w, h)));
+            });
+            toplevel.send_pending_configure();
+        } else if let Some(x11) = self.views[idx].window.x11_surface().cloned() {
+            let x = self.views[idx].x;
+            let y = self.views[idx].y;
+            let rect = smithay::utils::Rectangle::new((x, y).into(), (w, h).into());
+            if let Err(e) = x11.configure(Some(rect)) {
+                debug!("x11 configure failed: {e}");
+            }
+        }
+    }
+
+    fn place_view(&mut self, idx: usize) {
+        let window = self.views[idx].window.clone();
+        let loc = (
+            self.views[idx].render_x.round() as i32,
+            self.views[idx].render_y.round() as i32,
+        );
+        self.space.map_element(window, loc, false);
+        self.views[idx].mapped_in_space = true;
+    }
+
+    fn set_view_target(&mut self, idx: usize, x: i32, y: i32) {
+        let animate = self.config.animations.enabled
+            && self.config.animations.window_move
+            && self.config.animations.duration_ms > 0
+            && self.views[idx].mapped_in_space;
+        let v = &mut self.views[idx];
+        if v.x == x && v.y == y {
+            return;
+        }
+        if animate {
+            v.anim = Some(MoveAnim {
+                start: Instant::now(),
+                duration_ms: self.config.animations.duration_ms as u32,
+                from_x: v.render_x,
+                from_y: v.render_y,
+                to_x: x as f32,
+                to_y: y as f32,
+            });
+        } else {
+            v.render_x = x as f32;
+            v.render_y = y as f32;
+            v.anim = None;
+        }
+        v.x = x;
+        v.y = y;
+    }
+
+    /// Advance window position animations; called once per rendered frame.
+    pub fn tick_animations(&mut self) {
+        let now = Instant::now();
+        let mut updates = Vec::new();
+        for idx in 0..self.views.len() {
+            let Some(anim) = self.views[idx].anim.clone() else {
+                continue;
+            };
+            let elapsed = now.duration_since(anim.start).as_secs_f32() * 1000.0;
+            let t = if anim.duration_ms == 0 {
+                1.0
+            } else {
+                (elapsed / anim.duration_ms as f32).clamp(0.0, 1.0)
+            };
+            let eased = 1.0 - (1.0 - t).powi(3);
+            let rx = anim.from_x + (anim.to_x - anim.from_x) * eased;
+            let ry = anim.from_y + (anim.to_y - anim.from_y) * eased;
+            self.views[idx].render_x = rx;
+            self.views[idx].render_y = ry;
+            if t >= 1.0 {
+                self.views[idx].anim = None;
+                self.views[idx].render_x = anim.to_x;
+                self.views[idx].render_y = anim.to_y;
+            }
+            updates.push((idx, rx.round() as i32, ry.round() as i32));
+        }
+        for (idx, x, y) in updates {
+            if idx < self.views.len() && self.views[idx].mapped_in_space {
+                let window = self.views[idx].window.clone();
+                self.space.map_element(window, (x, y), false);
+            }
+        }
+    }
+
+    fn unmap_view(&mut self, idx: usize) {
+        if self.views[idx].mapped_in_space {
+            let window = self.views[idx].window.clone();
+            self.space.unmap_elem(&window);
+            self.views[idx].mapped_in_space = false;
+        }
+    }
+
+    /// Tile active-workspace views, position floating views, and sync Space
+    /// membership with workspace visibility.
+    pub fn arrange(&mut self) {
+        let Some(area) = self.usable_area() else {
+            return;
+        };
+        let active = self.active_workspace;
+        self.views.retain(|v| v.window.alive());
+        if let Some(focused) = self.focused
+            && self.view_index_by_id(focused).is_none()
+        {
+            self.focused = None;
+        }
+
+        // Hide views that are not on the active workspace or not alive.
+        let hidden: Vec<usize> = self
+            .views
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.workspace != active || !v.window.alive())
+            .map(|(i, _)| i)
+            .collect();
+        for idx in hidden {
+            self.unmap_view(idx);
+        }
+
+        // Fullscreen view covers the usable area on top.
+        if let Some(idx) = self
+            .views
+            .iter()
+            .position(|v| v.workspace == active && v.fullscreen && v.window.alive())
+        {
+            self.set_view_target(idx, area.x, area.y);
+            self.views[idx].w = area.w;
+            self.views[idx].h = area.h;
+            self.configure_view(idx, area.w, area.h);
+            self.place_view(idx);
+            return;
+        }
+
+        let gaps = self.config.gaps.max(0);
+        let work = Rect::new(
+            area.x + gaps,
+            area.y + gaps,
+            area.w - 2 * gaps,
+            area.h - 2 * gaps,
+        );
+        if work.w > 0 && work.h > 0 {
+            let tiled: Vec<usize> = self
+                .views
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| {
+                    v.workspace == active && v.window.alive() && !v.floating && !v.fullscreen
+                })
+                .map(|(i, _)| i)
+                .collect();
+            let count = tiled.len() as i32;
+            let boxes = match self.config.layout {
+                Layout::Dwindle => tiling::dwindle(count, work, self.config.split_ratio),
+                Layout::Grid => tiling::grid(count, work),
+                Layout::Monocle => tiling::monocle(count, work),
+                Layout::Master => {
+                    tiling::master_stack(count, work, self.config.nmaster, self.config.mfact)
+                }
+            };
+            for (idx, b) in tiled.iter().copied().zip(boxes) {
+                let x = b.x + gaps;
+                let y = b.y + gaps;
+                let w = (b.w - 2 * gaps).max(1);
+                let h = (b.h - 2 * gaps).max(1);
+                self.set_view_target(idx, x, y);
+                self.views[idx].w = w;
+                self.views[idx].h = h;
+                self.configure_view(idx, w, h);
+                self.place_view(idx);
+            }
+        }
+
+        // Floating views keep their own geometry; give new ones a default.
+        let floating: Vec<usize> = self
+            .views
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| {
+                v.workspace == active && v.window.alive() && v.floating && !v.fullscreen
+            })
+            .map(|(i, _)| i)
+            .collect();
+        for idx in floating {
+            if self.views[idx].w <= 0 || self.views[idx].h <= 0 {
+                self.views[idx].w = 640.min(area.w.max(1));
+                self.views[idx].h = 480.min(area.h.max(1));
+                let fx = area.x + (area.w - self.views[idx].w) / 2;
+                let fy = area.y + (area.h - self.views[idx].h) / 2;
+                self.set_view_target(idx, fx, fy);
+            }
+            let w = self.views[idx].w;
+            let h = self.views[idx].h;
+            self.configure_view(idx, w, h);
+            self.place_view(idx);
+        }
+
+        // Keep focus valid if the focused view was destroyed/hidden.
+        if let Some(focused) = self.focused {
+            let still_visible = self
+                .view_index_by_id(focused)
+                .map(|i| self.views[i].workspace == active)
+                .unwrap_or(false);
+            if !still_visible {
+                self.focused = None;
+            }
+        }
+    }
+
+    pub fn top_visible_view(&self) -> Option<u64> {
+        self.views
+            .iter()
+            .rev()
+            .find(|v| v.workspace == self.active_workspace && v.window.alive())
+            .map(|v| v.id)
+    }
+
+    pub fn focus_view(&mut self, id: Option<u64>) {
+        let changed = self.focused != id;
+        let serial = SERIAL_COUNTER.next_serial();
+        if let Some(prev) = self.focused
+            && let Some(idx) = self.view_index_by_id(prev)
+        {
+            self.views[idx].window.set_activated(false);
+            if let Some(t) = self.view_toplevel(idx) {
+                t.send_pending_configure();
+            }
+        }
+        let keyboard = self.seat.get_keyboard();
+        self.focused = id;
+        match id.and_then(|v| self.view_index_by_id(v)) {
+            None => {
+                if let Some(keyboard) = keyboard {
+                    keyboard.set_focus(self, Option::<WlSurface>::None, serial);
+                }
+            }
+            Some(idx) => {
+                let window = self.views[idx].window.clone();
+                let surface = window.toplevel().map(|t| t.wl_surface().clone());
+                self.space.raise_element(&window, true);
+                window.set_activated(true);
+                if let Some(t) = window.toplevel() {
+                    t.send_pending_configure();
+                }
+                self.views[idx].mapped_in_space = true;
+                if let Some(keyboard) = keyboard {
+                    keyboard.set_focus(self, surface, serial);
+                }
+            }
+        }
+        if changed {
+            self.notify(Event::FocusChanged { id: self.focused });
+        }
+    }
+
+    pub fn focused_view_index(&self) -> Option<usize> {
+        self.focused.and_then(|id| self.view_index_by_id(id))
+    }
+
+    pub fn focus_cycle(&mut self, dir: i32) {
+        let visible: Vec<u64> = self
+            .views
+            .iter()
+            .filter(|v| v.workspace == self.active_workspace && v.window.alive())
+            .map(|v| v.id)
+            .collect();
+        if visible.is_empty() {
+            self.focus_view(None);
+            return;
+        }
+        let cur = self
+            .focused
+            .and_then(|id| visible.iter().position(|&v| v == id));
+        let next = match cur {
+            None => 0,
+            Some(idx) => {
+                let n = visible.len() as i32;
+                let next = (idx as i32 + dir).rem_euclid(n);
+                next as usize
+            }
+        };
+        self.focus_view(Some(visible[next]));
+    }
+
+    pub fn switch_workspace(&mut self, ws: u8) -> Result<(), RpcError> {
+        let count = self.workspaces();
+        if ws >= count {
+            return Err(RpcError::new(
+                error_codes::INVALID_PARAMS,
+                format!("workspace {ws} out of range 0..{count}"),
+            ));
+        }
+        if ws == self.active_workspace {
+            return Ok(());
+        }
+        self.active_workspace = ws;
+        self.focused = None;
+        self.arrange();
+        let top = self.top_visible_view();
+        self.focus_view(top);
+        self.notify(Event::WorkspaceChanged { workspace: ws });
+        Ok(())
+    }
+
+    pub fn workspaces(&self) -> u8 {
+        self.config.workspaces.clamp(1, 9) as u8
+    }
+
+    pub fn snapshot(&self) -> StateSnapshot {
+        let mode = self.output.current_mode();
+        let (width, height) = mode.map(|m| (m.size.w, m.size.h)).unwrap_or((1280, 800));
+        let outputs = vec![OutputState {
+            name: "winit".into(),
+            width,
+            height,
+            refresh_mhz: mode.map(|m| m.refresh).unwrap_or(60_000),
+            vrr: false,
+        }];
+        let windows = self
+            .views
+            .iter()
+            .filter(|v| v.window.alive())
+            .map(|v| {
+                let (app_id, title, class, xwayland) = window_meta(&v.window);
+                WindowState {
+                    id: v.id,
+                    app_id,
+                    title,
+                    class,
+                    xwayland,
+                    workspace: v.workspace,
+                    floating: v.floating,
+                    fullscreen: v.fullscreen,
+                    focused: self.focused == Some(v.id),
+                    x: v.x,
+                    y: v.y,
+                    width: v.w,
+                    height: v.h,
+                }
+            })
+            .collect();
+        StateSnapshot {
+            outputs,
+            windows,
+            active_workspace: self.active_workspace,
+            workspaces: self.workspaces(),
+            layout: self.config.layout,
+            focused_window: self.focused,
+        }
+    }
+
+    fn window_state_for(&self, idx: usize) -> Option<WindowState> {
+        let v = &self.views[idx];
+        if !v.window.alive() {
+            return None;
+        }
+        let (app_id, title, class, xwayland) = window_meta(&v.window);
+        Some(WindowState {
+            id: v.id,
+            app_id,
+            title,
+            class,
+            xwayland,
+            workspace: v.workspace,
+            floating: v.floating,
+            fullscreen: v.fullscreen,
+            focused: self.focused == Some(v.id),
+            x: v.x,
+            y: v.y,
+            width: v.w,
+            height: v.h,
+        })
+    }
+
+    pub fn notify(&self, event: Event) {
+        if let Some(service) = &self.config_service {
+            let _ = service.notify_event(event);
+        }
+    }
+
+    fn apply_keymap(&mut self) {
+        let keyboard_cfg = self.config.keyboard.clone();
+        let Some(keyboard) = self.seat.get_keyboard() else {
+            return;
+        };
+        let xkb_config = if keyboard_cfg.layout.is_empty()
+            && keyboard_cfg.variant.is_empty()
+            && keyboard_cfg.options.is_empty()
+        {
+            XkbConfig::default()
+        } else {
+            XkbConfig {
+                rules: "",
+                model: "",
+                layout: &keyboard_cfg.layout,
+                variant: &keyboard_cfg.variant,
+                options: if keyboard_cfg.options.is_empty() {
+                    None
+                } else {
+                    Some(keyboard_cfg.options.clone())
+                },
+            }
+        };
+        if let Err(e) = keyboard.set_xkb_config(self, xkb_config) {
+            error!("keyboard: cannot compile keymap: {e}");
+        }
+    }
+
+    pub fn apply_config(&mut self, config: Config, revision: u64) {
+        self.config = config;
+        self.config_revision = revision;
+        self.config_fallback = false;
+        let count = self.workspaces();
+        if self.active_workspace >= count {
+            self.active_workspace = count - 1;
+        }
+        for view in &mut self.views {
+            if view.workspace >= count {
+                view.workspace = 0;
+            }
+        }
+        self.compiled_bindings = compile_bindings(&self.config);
+        self.wallpaper.tried_path.clear();
+        self.warnbar.key = None;
+        self.apply_keymap();
+        self.arrange();
+        let top = self.focused.or_else(|| self.top_visible_view());
+        self.focus_view(top);
+        info!(
+            "config applied rev={} gaps={} mfact={} nmaster={} workspaces={} bindings={}",
+            revision,
+            self.config.gaps,
+            self.config.mfact,
+            self.config.nmaster,
+            self.config.workspaces,
+            self.compiled_bindings.len()
+        );
+    }
+
+    pub fn handle_keybinding(&mut self, mods: &ModifiersState, sym: xkb::Keysym) -> bool {
+        let mut mask = 0u32;
+        if mods.shift {
+            mask |= aquawm_core::config::MOD_SHIFT;
+        }
+        if mods.ctrl {
+            mask |= aquawm_core::config::MOD_CTRL;
+        }
+        if mods.alt {
+            mask |= aquawm_core::config::MOD_ALT;
+        }
+        if mods.logo {
+            mask |= aquawm_core::config::MOD_SUPER;
+        }
+        let action = self
+            .compiled_bindings
+            .iter()
+            .find(|b| b.mods == mask && b.sym == sym)
+            .map(|b| b.action.clone());
+        if let Some(action) = action {
+            if let Err(e) = self.run_action(action) {
+                warn!("action failed: {}", e.message);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn run_action(&mut self, action: Action) -> Result<(), RpcError> {
+        match action {
+            Action::SpawnTerminal => {
+                self.spawn_terminal();
+                Ok(())
+            }
+            Action::Spawn { argv } => spawn_detached(
+                &argv,
+                &Default::default(),
+                &self.socket_name,
+                self.x11_display,
+            )
+            .map_err(|e| RpcError::new(error_codes::INTERNAL_ERROR, e)),
+            Action::Close => {
+                if let Some(idx) = self.focused_view_index()
+                    && let Some(t) = self.view_toplevel(idx)
+                {
+                    t.send_close();
+                }
+                Ok(())
+            }
+            Action::Quit => {
+                self.notify(Event::Shutdown);
+                self.loop_signal.stop();
+                Ok(())
+            }
+            Action::FocusNext => {
+                self.focus_cycle(1);
+                Ok(())
+            }
+            Action::FocusPrev => {
+                self.focus_cycle(-1);
+                Ok(())
+            }
+            Action::ToggleFloating => {
+                if let Some(idx) = self.focused_view_index() {
+                    self.views[idx].floating = !self.views[idx].floating;
+                    let id = self.views[idx].id;
+                    self.arrange();
+                    self.focus_view(Some(id));
+                }
+                Ok(())
+            }
+            Action::CycleLayout => {
+                self.config.layout = self.config.layout.next();
+                self.arrange();
+                self.focus_view(self.focused);
+                self.notify(Event::LayoutChanged {
+                    layout: self.config.layout,
+                });
+                Ok(())
+            }
+            Action::Workspace(n) => {
+                let ws = n.saturating_sub(1);
+                self.switch_workspace(ws)
+            }
+            Action::MoveToWorkspace(n) => {
+                let ws = n.saturating_sub(1);
+                let count = self.workspaces();
+                if ws >= count {
+                    return Err(RpcError::new(
+                        error_codes::INVALID_PARAMS,
+                        format!("workspace {n} out of range 1..={count}"),
+                    ));
+                }
+                if let Some(idx) = self.focused_view_index() {
+                    self.views[idx].workspace = ws;
+                    self.focused = None;
+                    self.arrange();
+                    let top = self.top_visible_view();
+                    self.focus_view(top);
+                }
+                Ok(())
+            }
+            Action::ReloadConfig => {
+                if let Some(service) = &self.config_service {
+                    service.request_reload(ReloadSource::Manual);
+                } else {
+                    info!("reload requested but no config service is running");
+                }
+                Ok(())
+            }
+            Action::Notify { name } => {
+                self.notify(Event::BindingPressed { name });
+                Ok(())
+            }
+        }
+    }
+
+    fn spawn_terminal(&self) {
+        let configured = self.config.terminal.clone();
+        let mut candidates: Vec<String> = Vec::new();
+        for name in [configured.as_str(), "kitty", "foot", "weston-terminal"] {
+            if !name.is_empty() && !candidates.iter().any(|c| c == name) {
+                candidates.push(name.to_string());
+            }
+        }
+        for candidate in candidates {
+            let argv = [candidate.clone()];
+            match spawn_detached(
+                &argv,
+                &Default::default(),
+                &self.socket_name,
+                self.x11_display,
+            ) {
+                Ok(()) => {
+                    info!("spawn-terminal: spawned {candidate}");
+                    return;
+                }
+                Err(e) => debug!("spawn-terminal: {candidate}: {e}"),
+            }
+        }
+        error!("spawn-terminal: no terminal on PATH (tried {configured})");
+    }
+
+    // ------------------------------------------------------------------
+    // New toplevel / commit / destroy hooks
+    // ------------------------------------------------------------------
+
+    pub fn view_index_by_x11(&self, surface: &X11Surface) -> Option<usize> {
+        self.views.iter().position(|v| {
+            v.window
+                .x11_surface()
+                .map(|x| x == surface)
+                .unwrap_or(false)
+        })
+    }
+
+    pub fn add_x11_window(&mut self, x11: X11Surface, floating: bool, focus: bool) -> u64 {
+        let window = Window::new_x11_window(x11.clone());
+        let geometry = x11.geometry();
+        let id = self.next_view_id;
+        self.next_view_id += 1;
+        self.views.push(ViewEntry {
+            id,
+            window,
+            workspace: self.active_workspace,
+            floating,
+            fullscreen: false,
+            rule_float: floating,
+            x: geometry.loc.x,
+            y: geometry.loc.y,
+            w: geometry.size.w.max(1),
+            h: geometry.size.h.max(1),
+            configured_size: None,
+            rules_applied: false,
+            mapped_in_space: false,
+            render_x: geometry.loc.x as f32,
+            render_y: geometry.loc.y as f32,
+            anim: None,
+        });
+        let idx = self.views.len() - 1;
+        self.apply_rules_to_view(idx);
+        let ws = self.views[idx].workspace;
+        if ws != self.active_workspace {
+            self.views[idx].workspace = self.active_workspace;
+        }
+        self.arrange();
+        if focus {
+            self.focus_view(Some(id));
+        }
+        if let Some(state) = self.window_state_for(idx) {
+            self.notify(Event::WindowOpened { window: state });
+        }
+        id
+    }
+
+    pub fn remove_x11_view(&mut self, surface: &X11Surface) {
+        let Some(idx) = self.view_index_by_x11(surface) else {
+            return;
+        };
+        let id = self.views[idx].id;
+        self.unmap_view(idx);
+        let window = self.views[idx].window.clone();
+        self.space.unmap_elem(&window);
+        self.views.remove(idx);
+        if self.focused == Some(id) {
+            self.focused = None;
+            self.focus_view(None);
+        }
+        self.arrange();
+        if self.focused.is_none() {
+            let top = self.top_visible_view();
+            self.focus_view(top);
+        }
+        self.notify(Event::WindowClosed { id });
+    }
+
+    pub fn x11_configure_request(
+        &mut self,
+        surface: &X11Surface,
+        x: Option<i32>,
+        y: Option<i32>,
+        w: Option<u32>,
+        h: Option<u32>,
+    ) {
+        let Some(idx) = self.view_index_by_x11(surface) else {
+            return;
+        };
+        if self.views[idx].floating {
+            if let Some(nx) = x {
+                self.views[idx].x = nx;
+                self.views[idx].render_x = nx as f32;
+            }
+            if let Some(ny) = y {
+                self.views[idx].y = ny;
+                self.views[idx].render_y = ny as f32;
+            }
+            if let Some(nw) = w {
+                self.views[idx].w = (nw as i32).max(1);
+            }
+            if let Some(nh) = h {
+                self.views[idx].h = (nh as i32).max(1);
+            }
+            let (nx, ny, nw, nh) = (
+                self.views[idx].x,
+                self.views[idx].y,
+                self.views[idx].w,
+                self.views[idx].h,
+            );
+            let window = self.views[idx].window.clone();
+            self.space.map_element(window, (nx, ny), false);
+            self.views[idx].configured_size = Some((nw, nh));
+            let rect = smithay::utils::Rectangle::new((nx, ny).into(), (nw, nh).into());
+            let _ = surface.configure(Some(rect));
+        } else {
+            self.arrange();
+        }
+    }
+
+    pub fn x11_configure_notify(&mut self, surface: &X11Surface, geometry: Rect) {
+        let Some(idx) = self.view_index_by_x11(surface) else {
+            return;
+        };
+        if !self.views[idx].floating {
+            return;
+        }
+        self.views[idx].x = geometry.x;
+        self.views[idx].y = geometry.y;
+        self.views[idx].render_x = geometry.x as f32;
+        self.views[idx].render_y = geometry.y as f32;
+        self.views[idx].w = geometry.w.max(1);
+        self.views[idx].h = geometry.h.max(1);
+        let window = self.views[idx].window.clone();
+        self.space
+            .map_element(window, (geometry.x, geometry.y), false);
+    }
+
+    pub fn start_x11_grab(
+        &mut self,
+        view_id: u64,
+        button: u32,
+        resize: bool,
+        edges: u8,
+        serial: smithay::utils::Serial,
+    ) {
+        let Some(idx) = self.view_index_by_id(view_id) else {
+            return;
+        };
+        let start_tiled = !self.views[idx].floating && !resize;
+        if start_tiled {
+            self.views[idx].floating = true;
+            self.arrange();
+        }
+        let Some(idx) = self.view_index_by_id(view_id) else {
+            return;
+        };
+        let (x, y, w, h) = (
+            self.views[idx].x,
+            self.views[idx].y,
+            self.views[idx].w.max(1),
+            self.views[idx].h.max(1),
+        );
+        let location = self.pointer_location;
+        let focus = self.surface_under(location);
+        let start_data = smithay::input::pointer::GrabStartData {
+            focus,
+            button,
+            location,
+        };
+        let mode = if resize {
+            crate::grabs::GrabMode::Resize {
+                edges,
+                orig_x: x,
+                orig_y: y,
+                orig_w: w,
+                orig_h: h,
+            }
+        } else {
+            crate::grabs::GrabMode::Move {
+                start_tiled,
+                orig_x: x,
+                orig_y: y,
+            }
+        };
+        let grab = crate::grabs::ViewGrab {
+            start_data,
+            view_id,
+            mode,
+        };
+        if let Some(pointer) = self.seat.get_pointer() {
+            pointer.set_grab(self, grab, serial, smithay::input::pointer::Focus::Clear);
+        }
+    }
+
+    pub fn add_toplevel(&mut self, toplevel: ToplevelSurface) -> u64 {
+        let window = Window::new_wayland_window(toplevel);
+        let id = self.next_view_id;
+        self.next_view_id += 1;
+        self.views.push(ViewEntry {
+            id,
+            window,
+            workspace: self.active_workspace,
+            floating: false,
+            fullscreen: false,
+            rule_float: false,
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+            configured_size: None,
+            rules_applied: false,
+            mapped_in_space: false,
+            render_x: 0.0,
+            render_y: 0.0,
+            anim: None,
+        });
+        self.arrange();
+        self.focus_view(Some(id));
+        if let Some(idx) = self.view_index_by_id(id)
+            && let Some(state) = self.window_state_for(idx)
+        {
+            self.notify(Event::WindowOpened { window: state });
+        }
+        id
+    }
+
+    fn apply_rules_to_view(&mut self, idx: usize) {
+        let (app_id, title, _class, xwayland) = window_meta(&self.views[idx].window);
+        let mut floating = self.views[idx].floating;
+        let mut workspace = self.views[idx].workspace;
+        for rule in &self.config.rules {
+            if !rule_matches(rule, &app_id, &title, xwayland) {
+                continue;
+            }
+            if let Some(f) = rule.floating {
+                floating = f;
+            }
+            if rule.workspace >= 1 && rule.workspace <= self.config.workspaces {
+                workspace = (rule.workspace - 1) as u8;
+            }
+        }
+        self.views[idx].floating = floating;
+        self.views[idx].rule_float = floating;
+        if workspace != self.views[idx].workspace {
+            self.views[idx].workspace = workspace;
+        }
+        self.views[idx].rules_applied = true;
+    }
+
+    pub fn handle_surface_commit(&mut self, surface: &WlSurface) {
+        if self.handle_layer_commit(surface) {
+            return;
+        }
+        let mut root = surface.clone();
+        while let Some(parent) = get_parent(&root) {
+            root = parent;
+        }
+        if let Some(idx) = self.view_index_by_surface(&root) {
+            let window = self.views[idx].window.clone();
+            window.on_commit();
+            let Some(toplevel) = self.view_toplevel(idx) else {
+                return;
+            };
+            if !initial_configure_sent(toplevel.wl_surface()) {
+                toplevel.send_configure();
+            }
+            if !self.views[idx].rules_applied {
+                self.apply_rules_to_view(idx);
+                self.arrange();
+                if self.views[idx].workspace == self.active_workspace {
+                    let id = self.views[idx].id;
+                    self.focus_view(Some(id));
+                } else {
+                    self.focused = None;
+                    self.arrange();
+                    let top = self.top_visible_view();
+                    self.focus_view(top);
+                }
+            }
+        }
+        self.popups.commit(surface);
+        if let Some(popup) = self.popups.find_popup(surface)
+            && let smithay::desktop::PopupKind::Xdg(xdg) = popup
+            && !xdg.is_initial_configure_sent()
+        {
+            let _ = xdg.send_configure();
+        }
+        if !is_sync_subsurface(surface) {
+            debug!("surface commit handled");
+        }
+    }
+
+    pub fn remove_toplevel(&mut self, surface: &ToplevelSurface) {
+        let Some(idx) = self.view_index_by_surface(surface.wl_surface()) else {
+            return;
+        };
+        let id = self.views[idx].id;
+        self.unmap_view(idx);
+        let window = self.views[idx].window.clone();
+        self.space.unmap_elem(&window);
+        self.views.remove(idx);
+        if self.focused == Some(id) {
+            self.focused = None;
+            self.focus_view(None);
+        }
+        self.arrange();
+        if self.focused.is_none() {
+            let top = self.top_visible_view();
+            self.focus_view(top);
+        }
+        self.notify(Event::WindowClosed { id });
+    }
+
+    pub fn surface_under(
+        &self,
+        pos: Point<f64, Logical>,
+    ) -> Option<(WlSurface, Point<f64, Logical>)> {
+        let (window, location) = self.space.element_under(pos)?;
+        window
+            .surface_under(pos - location.to_f64(), WindowSurfaceType::ALL)
+            .map(|(surface, point)| (surface, (point + location).to_f64()))
+    }
+
+    pub fn move_view_to(&mut self, id: u64, x: i32, y: i32) {
+        let Some(idx) = self.view_index_by_id(id) else {
+            return;
+        };
+        self.views[idx].x = x;
+        self.views[idx].y = y;
+        self.views[idx].render_x = x as f32;
+        self.views[idx].render_y = y as f32;
+        self.views[idx].anim = None;
+        let window = self.views[idx].window.clone();
+        self.space.map_element(window, (x, y), false);
+    }
+
+    pub fn resize_view_to(&mut self, id: u64, x: i32, y: i32, w: i32, h: i32) {
+        let Some(idx) = self.view_index_by_id(id) else {
+            return;
+        };
+        self.views[idx].x = x;
+        self.views[idx].y = y;
+        self.views[idx].w = w;
+        self.views[idx].h = h;
+        self.views[idx].render_x = x as f32;
+        self.views[idx].render_y = y as f32;
+        self.views[idx].anim = None;
+        let window = self.views[idx].window.clone();
+        self.space.map_element(window, (x, y), false);
+        self.configure_view(idx, w, h);
+    }
+
+    pub fn dock_view(&mut self, id: u64) {
+        let Some(idx) = self.view_index_by_id(id) else {
+            return;
+        };
+        self.views[idx].floating = false;
+        self.arrange();
+        self.focus_view(Some(id));
+    }
+
+    /// Start an interactive move/resize grab from a compositor keybinding
+    /// (Super+Left-drag / Super+Right-drag).
+    pub fn begin_super_drag(
+        &mut self,
+        view_id: u64,
+        button: u32,
+        resize: bool,
+        serial: smithay::utils::Serial,
+    ) {
+        let Some(idx) = self.view_index_by_id(view_id) else {
+            return;
+        };
+        let start_tiled = !self.views[idx].floating;
+        if start_tiled {
+            self.views[idx].floating = true;
+            self.arrange();
+        }
+        let Some(idx) = self.view_index_by_id(view_id) else {
+            return;
+        };
+        let (x, y, w, h) = (
+            self.views[idx].x,
+            self.views[idx].y,
+            self.views[idx].w.max(1),
+            self.views[idx].h.max(1),
+        );
+        let location = self.pointer_location;
+        let focus = self.surface_under(location);
+        let start_data = smithay::input::pointer::GrabStartData {
+            focus,
+            button,
+            location,
+        };
+        let mode = if resize {
+            crate::grabs::GrabMode::Resize {
+                edges: crate::grabs::EDGE_BOTTOM | crate::grabs::EDGE_RIGHT,
+                orig_x: x,
+                orig_y: y,
+                orig_w: w,
+                orig_h: h,
+            }
+        } else {
+            crate::grabs::GrabMode::Move {
+                start_tiled,
+                orig_x: x,
+                orig_y: y,
+            }
+        };
+        let grab = crate::grabs::ViewGrab {
+            start_data,
+            view_id,
+            mode,
+        };
+        if let Some(pointer) = self.seat.get_pointer() {
+            pointer.set_grab(self, grab, serial, smithay::input::pointer::Focus::Clear);
+        }
+    }
+
+    pub fn handle_layer_commit(&mut self, surface: &WlSurface) -> bool {
+        let layer_hit = {
+            let mut map = layer_map_for_output(&self.output);
+            let Some(layer) = map
+                .layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)
+                .cloned()
+            else {
+                return false;
+            };
+            let initial_configure_sent = with_states(surface, |states| {
+                states
+                    .data_map
+                    .get::<LayerSurfaceData>()
+                    .map(|d| d.lock().unwrap().initial_configure_sent)
+                    .unwrap_or(true)
+            });
+            map.arrange();
+            if !initial_configure_sent {
+                layer.layer_surface().send_configure();
+            }
+            true
+        };
+        if layer_hit {
+            self.arrange();
+        }
+        layer_hit
+    }
+
+    pub fn add_layer_surface(
+        &mut self,
+        surface: WlrLayerSurface,
+        _layer: Layer,
+        namespace: String,
+    ) {
+        let mut map = layer_map_for_output(&self.output);
+        if let Err(e) = map.map_layer(&DesktopLayerSurface::new(surface, namespace)) {
+            warn!("failed to map layer surface: {e}");
+            return;
+        }
+        map.arrange();
+    }
+
+    pub fn remove_layer_surface(&mut self, surface: &WlrLayerSurface) {
+        {
+            let mut map = layer_map_for_output(&self.output);
+            let found = map
+                .layers()
+                .find(|layer| layer.layer_surface() == surface)
+                .cloned();
+            if let Some(layer) = found {
+                map.unmap_layer(&layer);
+            }
+        }
+        self.arrange();
+    }
+
+    pub fn set_fullscreen(&mut self, surface: &ToplevelSurface, fullscreen: bool) {
+        let Some(idx) = self.view_index_by_surface(surface.wl_surface()) else {
+            return;
+        };
+        self.views[idx].fullscreen = fullscreen;
+        let id = self.views[idx].id;
+        let toplevel = self.view_toplevel(idx);
+        if let Some(toplevel) = toplevel {
+            toplevel.with_pending_state(|state| {
+                if fullscreen {
+                    state.states.set(
+                        smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State::Fullscreen,
+                    );
+                } else {
+                    state.states.unset(
+                        smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State::Fullscreen,
+                    );
+                }
+            });
+            toplevel.send_pending_configure();
+        }
+        self.arrange();
+        self.focus_view(Some(id));
+    }
+
+    pub fn notify_title_changed(&mut self, surface: &ToplevelSurface) {
+        let Some(idx) = self.view_index_by_surface(surface.wl_surface()) else {
+            return;
+        };
+        let id = self.views[idx].id;
+        let (_, title) = toplevel_meta(surface);
+        self.notify(Event::WindowTitleChanged { id, title });
+    }
+
+    // ------------------------------------------------------------------
+    // Config service protocol handling
+    // ------------------------------------------------------------------
+
+    pub fn on_service_event(&mut self, event: ServiceEvent) {
+        match event {
+            ServiceEvent::Message { client, message } => match message {
+                proto::Incoming::Request(req) => self.handle_request(client, req),
+                proto::Incoming::Notification { .. } => {}
+                proto::Incoming::Response { .. } => {}
+            },
+            ServiceEvent::ClientConnected { client } => debug!("config client {client} connected"),
+            ServiceEvent::ClientDisconnected { client } => {
+                debug!("config client {client} disconnected")
+            }
+            ServiceEvent::ConfigProgramSpawned { pid } => {
+                info!("config program spawned (pid {pid})")
+            }
+            ServiceEvent::ConfigProgramExited { code, success } => {
+                info!("config program exited (code={code:?}, success={success})")
+            }
+            ServiceEvent::ConfigProgramSpawnFailed { message } => {
+                error!("config program spawn failed: {message}")
+            }
+            ServiceEvent::ReloadRequested { source } => {
+                info!("config reload requested ({source:?})")
+            }
+            ServiceEvent::WatchError { message } => warn!("config watch: {message}"),
+        }
+    }
+
+    fn respond(&self, client: ClientId, id: proto::Id, result: Value) {
+        if let Some(service) = &self.config_service {
+            let response = match proto::Response::success(id.clone(), result) {
+                Ok(r) => r,
+                Err(e) => proto::Response::error(
+                    id,
+                    RpcError::new(error_codes::INTERNAL_ERROR, e.to_string()),
+                ),
+            };
+            let _ = service.respond(client, response);
+        }
+    }
+
+    fn respond_error(&self, client: ClientId, id: proto::Id, error: RpcError) {
+        if let Some(service) = &self.config_service {
+            let _ = service.respond(client, proto::Response::error(id, error));
+        }
+    }
+
+    fn handle_request(&mut self, client: ClientId, req: proto::Request) {
+        let id = req.id.clone();
+        match req.method.as_str() {
+            method::APPLY_CONFIG => match validate_apply_params(req.params) {
+                Ok(applied) => {
+                    self.apply_config(applied.config, applied.revision);
+                    let result = ApplyConfigResult {
+                        revision: applied.revision,
+                        warnings: vec![],
+                    };
+                    self.notify(Event::ConfigApplied {
+                        revision: applied.revision,
+                    });
+                    match serde_json::to_value(result) {
+                        Ok(value) => self.respond(client, id, value),
+                        Err(e) => self.respond_error(
+                            client,
+                            id,
+                            RpcError::new(error_codes::INTERNAL_ERROR, e.to_string()),
+                        ),
+                    }
+                }
+                Err(error) => {
+                    self.notify(Event::ConfigError {
+                        message: error.message.clone(),
+                    });
+                    self.respond_error(client, id, error);
+                }
+            },
+            method::GET_STATE => match serde_json::to_value(self.snapshot()) {
+                Ok(value) => self.respond(client, id, value),
+                Err(e) => self.respond_error(
+                    client,
+                    id,
+                    RpcError::new(error_codes::INTERNAL_ERROR, e.to_string()),
+                ),
+            },
+            method::RUN_ACTION => {
+                let parsed: Result<ActionParams, _> =
+                    serde_json::from_value(req.params.unwrap_or(Value::Null));
+                match parsed {
+                    Ok(params) => match self.run_action(params.action) {
+                        Ok(()) => self.respond(client, id, Value::Null),
+                        Err(e) => self.respond_error(client, id, e),
+                    },
+                    Err(e) => self.respond_error(
+                        client,
+                        id,
+                        RpcError::new(error_codes::INVALID_PARAMS, format!("invalid action: {e}")),
+                    ),
+                }
+            }
+            method::SPAWN => {
+                let parsed: Result<proto::SpawnParams, _> =
+                    serde_json::from_value(req.params.unwrap_or(Value::Null));
+                match parsed {
+                    Ok(params) => {
+                        match spawn_detached(
+                            &params.argv,
+                            &params.env,
+                            &self.socket_name,
+                            self.x11_display,
+                        ) {
+                            Ok(()) => self.respond(client, id, Value::Null),
+                            Err(e) => self.respond_error(
+                                client,
+                                id,
+                                RpcError::new(error_codes::INTERNAL_ERROR, e),
+                            ),
+                        }
+                    }
+                    Err(e) => self.respond_error(
+                        client,
+                        id,
+                        RpcError::new(error_codes::INVALID_PARAMS, format!("invalid spawn: {e}")),
+                    ),
+                }
+            }
+            method::CLOSE_WINDOW => {
+                self.handle_window_command(client, id, req.params, |state, idx| {
+                    if let Some(t) = state.view_toplevel(idx) {
+                        t.send_close();
+                    }
+                })
+            }
+            method::FOCUS_WINDOW => {
+                self.handle_window_command(client, id, req.params, |state, idx| {
+                    let id = state.views[idx].id;
+                    state.focus_view(Some(id));
+                })
+            }
+            method::SET_WINDOW_FLOATING => {
+                let parsed: Result<proto::SetWindowFloatingParams, _> =
+                    serde_json::from_value(req.params.unwrap_or(Value::Null));
+                match parsed {
+                    Ok(params) => {
+                        if let Some(idx) = self.view_index_by_id(params.id) {
+                            self.views[idx].floating = params.floating;
+                            self.arrange();
+                            let view_id = self.views[idx].id;
+                            self.focus_view(Some(view_id));
+                            self.respond(client, id, Value::Null);
+                        } else {
+                            self.respond_error(
+                                client,
+                                id,
+                                RpcError::new(error_codes::NOT_FOUND, "window not found"),
+                            );
+                        }
+                    }
+                    Err(e) => self.respond_error(
+                        client,
+                        id,
+                        RpcError::new(error_codes::INVALID_PARAMS, format!("invalid params: {e}")),
+                    ),
+                }
+            }
+            method::MOVE_WINDOW => {
+                let parsed: Result<proto::MoveWindowParams, _> =
+                    serde_json::from_value(req.params.unwrap_or(Value::Null));
+                match parsed {
+                    Ok(params) => {
+                        if params.workspace >= self.workspaces() {
+                            self.respond_error(
+                                client,
+                                id,
+                                RpcError::new(
+                                    error_codes::INVALID_PARAMS,
+                                    format!("workspace out of range: {}", params.workspace),
+                                ),
+                            );
+                        } else if let Some(idx) = self.view_index_by_id(params.id) {
+                            self.views[idx].workspace = params.workspace;
+                            self.arrange();
+                            let top = self.top_visible_view();
+                            self.focus_view(top);
+                            self.respond(client, id, Value::Null);
+                        } else {
+                            self.respond_error(
+                                client,
+                                id,
+                                RpcError::new(error_codes::NOT_FOUND, "window not found"),
+                            );
+                        }
+                    }
+                    Err(e) => self.respond_error(
+                        client,
+                        id,
+                        RpcError::new(error_codes::INVALID_PARAMS, format!("invalid params: {e}")),
+                    ),
+                }
+            }
+            method::SWITCH_WORKSPACE => {
+                let parsed: Result<proto::SwitchWorkspaceParams, _> =
+                    serde_json::from_value(req.params.unwrap_or(Value::Null));
+                match parsed {
+                    Ok(params) => match self.switch_workspace(params.workspace) {
+                        Ok(()) => self.respond(client, id, Value::Null),
+                        Err(e) => self.respond_error(client, id, e),
+                    },
+                    Err(e) => self.respond_error(
+                        client,
+                        id,
+                        RpcError::new(error_codes::INVALID_PARAMS, format!("invalid params: {e}")),
+                    ),
+                }
+            }
+            method::QUIT => {
+                self.respond(client, id, Value::Null);
+                self.notify(Event::Shutdown);
+                self.loop_signal.stop();
+            }
+            other => self.respond_error(
+                client,
+                id,
+                RpcError::new(
+                    error_codes::METHOD_NOT_FOUND,
+                    format!("unknown method: {other}"),
+                ),
+            ),
+        }
+    }
+
+    fn handle_window_command(
+        &mut self,
+        client: ClientId,
+        id: proto::Id,
+        params: Option<Value>,
+        mut f: impl FnMut(&mut Self, usize),
+    ) {
+        let parsed: Result<proto::WindowParams, _> =
+            serde_json::from_value(params.unwrap_or(Value::Null));
+        match parsed {
+            Ok(p) => {
+                if let Some(idx) = self.view_index_by_id(p.id) {
+                    f(self, idx);
+                    self.respond(client, id, Value::Null);
+                } else {
+                    self.respond_error(
+                        client,
+                        id,
+                        RpcError::new(error_codes::NOT_FOUND, "window not found"),
+                    );
+                }
+            }
+            Err(e) => self.respond_error(
+                client,
+                id,
+                RpcError::new(error_codes::INVALID_PARAMS, format!("invalid params: {e}")),
+            ),
+        }
+    }
+}
+
+/// Procedurally generate a small arrow cursor (11x18 RGBA8, hotspot 0,0).
+pub fn make_default_cursor() -> (Vec<u8>, i32, i32) {
+    const W: i32 = 11;
+    const H: i32 = 18;
+    const POLY: [(f32, f32); 7] = [
+        (0.0, 0.0),
+        (0.0, 13.0),
+        (3.0, 10.0),
+        (5.0, 16.0),
+        (7.0, 15.0),
+        (5.0, 9.0),
+        (9.0, 9.0),
+    ];
+    fn inside(px: f32, py: f32, poly: &[(f32, f32)]) -> bool {
+        let mut hit = false;
+        let n = poly.len();
+        for i in 0..n {
+            let (x1, y1) = poly[i];
+            let (x2, y2) = poly[(i + 1) % n];
+            let cond = (y1 > py) != (y2 > py);
+            if cond {
+                let xint = x1 + (py - y1) * (x2 - x1) / (y2 - y1);
+                if px < xint {
+                    hit = !hit;
+                }
+            }
+        }
+        hit
+    }
+    let mut pixels = vec![0u8; (W * H * 4) as usize];
+    for y in 0..H {
+        for x in 0..W {
+            let cx = x as f32 + 0.5;
+            let cy = y as f32 + 0.5;
+            let fill = inside(cx, cy, &POLY);
+            let mut outline = false;
+            if !fill {
+                'outer: for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        if inside(cx + dx as f32, cy + dy as f32, &POLY) {
+                            outline = true;
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+            if fill || outline {
+                let i = ((y * W + x) * 4) as usize;
+                if fill {
+                    pixels[i] = 255;
+                    pixels[i + 1] = 255;
+                    pixels[i + 2] = 255;
+                }
+                pixels[i + 3] = 255;
+            }
+        }
+    }
+    (pixels, W, H)
+}

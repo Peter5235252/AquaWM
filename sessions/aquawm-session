@@ -1,0 +1,4 @@
+#!/bin/sh
+# Login-manager session wrapper: export the desktop name and exec the binary.
+export XDG_CURRENT_DESKTOP=aquawm
+exec aquawm "$@"

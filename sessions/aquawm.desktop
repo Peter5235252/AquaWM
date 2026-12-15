@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=AquaWM
+Comment=Tiling Wayland compositor (Rust + Smithay)
+Exec=aquawm-session
+TryExec=aquawm-session
+Type=Application
+DesktopNames=aquawm

@@ -1,0 +1,24 @@
+[package]
+name = "aquawm-ctl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "aquawm-ctl"
+path = "src/main.rs"
+
+[[bin]]
+name = "aquawm-configd"
+path = "src/bin/aquawm-configd.rs"
+
+[dependencies]
+aquawm-core.workspace = true
+aquawm-proto.workspace = true
+aquawm-config.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+
+[lints]
+workspace = true

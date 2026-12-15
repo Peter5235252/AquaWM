@@ -1,0 +1,13 @@
+[package]
+name = "aquawm-egl"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+calloop = "0.14"
+wayland-server = "0.31"
+smithay = { version = "0.7", default-features = false, features = ["renderer_gl", "backend_gbm"] }
+
+[lints]

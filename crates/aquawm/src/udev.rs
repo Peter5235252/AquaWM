@@ -1,0 +1,349 @@
+//! Real-hardware backend: libseat session, udev/DRM/KMS output with GBM +
+//! GLES rendering, VRR, and libinput input. Single-GPU, single-output MVP
+//! (the same single-output tiling assumption as the original compositor).
+
+use crate::CalloopData;
+use crate::render::{self, OutputElement};
+use crate::state::AquaWM;
+use smithay::backend::allocator::Fourcc;
+use smithay::backend::allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice};
+use smithay::backend::drm::compositor::FrameFlags;
+use smithay::backend::drm::exporter::gbm::GbmFramebufferExporter;
+use smithay::backend::drm::output::{DrmOutput, DrmOutputManager, DrmOutputRenderElements};
+use smithay::backend::drm::{DrmDevice, DrmDeviceFd, DrmEvent, DrmEventMetadata};
+use smithay::backend::egl::{EGLContext, EGLDevice};
+use smithay::backend::input::InputEvent;
+use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface};
+use smithay::backend::renderer::gles::GlesRenderer;
+use smithay::backend::session::libseat::LibSeatSession;
+use smithay::backend::session::{Event as SessionEvent, Session};
+use smithay::backend::udev::{UdevBackend, UdevEvent};
+use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
+use smithay::reexports::calloop::EventLoop;
+use smithay::reexports::drm::control::{Device as _, ModeTypeFlags, connector, crtc};
+use smithay::reexports::input::{DeviceCapability, Libinput};
+use smithay::reexports::rustix::fs::OFlags;
+use smithay::utils::{DeviceFd, IsAlive, Logical, Size, Transform};
+use tracing::{error, info, warn};
+
+type Allocator = GbmAllocator<DrmDeviceFd>;
+type Exporter = GbmFramebufferExporter<DrmDeviceFd>;
+type OutputManager = DrmOutputManager<Allocator, Exporter, (), DrmDeviceFd>;
+type DrmOut = DrmOutput<Allocator, Exporter, (), DrmDeviceFd>;
+
+pub struct HardwareBackend {
+    pub session: LibSeatSession,
+    pub renderer: GlesRenderer,
+    pub drm_output: DrmOut,
+    pub _manager: OutputManager,
+    pub crtc: crtc::Handle,
+    pub vrr: bool,
+    pub paused: bool,
+}
+
+fn connector_name(info: &connector::Info) -> String {
+    format!("{:?}-{}", info.interface(), info.interface_id())
+}
+
+fn wl_mode_from_drm(mode: &smithay::reexports::drm::control::Mode) -> Mode {
+    let (w, h) = mode.size();
+    Mode {
+        size: (w as i32, h as i32).into(),
+        refresh: (mode.vrefresh() as i32) * 1000,
+    }
+}
+
+pub fn init_udev(
+    event_loop: &mut EventLoop<CalloopData>,
+    data: &mut CalloopData,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let (mut session, notifier) = LibSeatSession::new()?;
+    let seat = session.seat();
+
+    let udev_backend = UdevBackend::new(&seat)?;
+    let mut libinput_context =
+        Libinput::new_with_udev::<LibinputSessionInterface<LibSeatSession>>(session.clone().into());
+    libinput_context
+        .udev_assign_seat(&seat)
+        .map_err(|e| format!("failed to assign libinput seat: {e:?}"))?;
+    let libinput_backend = LibinputInputBackend::new(libinput_context.clone());
+
+    event_loop.handle().insert_source(
+        libinput_backend,
+        |mut event, _, data: &mut CalloopData| {
+            if let InputEvent::DeviceAdded { device } = &mut event
+                && device.has_capability(DeviceCapability::Keyboard)
+                && let Some(led_state) = data.state.seat.get_keyboard().map(|k| k.led_state())
+            {
+                device.led_update(led_state.into());
+            }
+            data.state.process_input_event(event);
+        },
+    )?;
+
+    let mut libinput_for_notifier = libinput_context.clone();
+    event_loop.handle().insert_source(
+        notifier,
+        move |event, _, data: &mut CalloopData| match event {
+            SessionEvent::PauseSession => {
+                libinput_for_notifier.suspend();
+                if let Some(hw) = data.hardware.as_mut() {
+                    hw.paused = true;
+                }
+            }
+            SessionEvent::ActivateSession => {
+                let _ = libinput_for_notifier.resume();
+                if let Some(hw) = data.hardware.as_mut() {
+                    hw.paused = false;
+                }
+                render_hardware(data);
+            }
+        },
+    )?;
+
+    let mut devices: Vec<(u64, std::path::PathBuf)> = udev_backend
+        .device_list()
+        .map(|(id, path)| (id, path.to_path_buf()))
+        .collect();
+    devices.sort_by_key(|(_, path)| path.clone());
+
+    event_loop.handle().insert_source(
+        udev_backend,
+        |event, _, data: &mut CalloopData| match event {
+            UdevEvent::Added { path, .. } => {
+                let _ = data;
+                info!(
+                    "DRM device hotplug {} ignored (single-output MVP; restart to apply)",
+                    path.display()
+                );
+            }
+            UdevEvent::Removed { .. } => {
+                warn!("DRM device removed; keeping last frame");
+            }
+            UdevEvent::Changed { .. } => {}
+        },
+    )?;
+
+    let mut added = false;
+    for (_, path) in devices {
+        match create_and_store_hardware(event_loop, data, &mut session, &path) {
+            Ok(()) => {
+                added = true;
+                break;
+            }
+            Err(e) => warn!("DRM device {} failed: {e}", path.display()),
+        }
+    }
+    if !added {
+        return Err("no usable DRM/GPU device found".into());
+    }
+    render_hardware(data);
+    Ok(())
+}
+
+fn create_and_store_hardware(
+    event_loop: &mut EventLoop<CalloopData>,
+    data: &mut CalloopData,
+    session: &mut LibSeatSession,
+    path: &std::path::Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let fd_owned = session.open(
+        path,
+        OFlags::RDWR | OFlags::CLOEXEC | OFlags::NOCTTY | OFlags::NONBLOCK,
+    )?;
+    let fd = DrmDeviceFd::new(DeviceFd::from(fd_owned));
+    let (drm, notifier) = DrmDevice::new(fd.clone(), true)?;
+
+    // Pick the first connected connector with modes and the first CRTC.
+    let resources = drm.resource_handles()?;
+    let connector_handles = resources.connectors().to_vec();
+    let mut chosen: Option<(connector::Handle, connector::Info)> = None;
+    for handle in connector_handles {
+        let info = drm.get_connector(handle, true)?;
+        if info.state() == connector::State::Connected && !info.modes().is_empty() {
+            chosen = Some((handle, info));
+            break;
+        }
+    }
+    let Some((connector_handle, connector_info)) = chosen else {
+        return Err("no connected connector with modes".into());
+    };
+    let crtc = *resources.crtcs().first().ok_or("no CRTC available")?;
+    let mode_list = connector_info.modes().to_vec();
+    let mode_id = mode_list
+        .iter()
+        .position(|m| m.mode_type().contains(ModeTypeFlags::PREFERRED))
+        .unwrap_or(0);
+    let drm_mode = mode_list[mode_id];
+    let wl_mode = wl_mode_from_drm(&drm_mode);
+    let planes = drm.planes(&crtc).ok();
+
+    let gbm = GbmDevice::new(fd)?;
+    let egl_display = aquawm_egl::new_egl_display(gbm.clone())?;
+    let egl_device = EGLDevice::device_for_display(&egl_display)?;
+    if egl_device.is_software() {
+        return Err("software EGL device".into());
+    }
+    let render_node = egl_device.try_get_render_node().ok().flatten();
+    let context = EGLContext::new(&egl_display)?;
+    let mut renderer = aquawm_egl::new_gles_renderer(context)?;
+    let render_formats: Vec<_> = renderer
+        .egl_context()
+        .dmabuf_render_formats()
+        .iter()
+        .copied()
+        .collect();
+    let allocator = GbmAllocator::new(
+        gbm.clone(),
+        GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
+    );
+    let exporter = GbmFramebufferExporter::new(gbm.clone(), render_node);
+    let mut manager = DrmOutputManager::new(
+        drm,
+        allocator,
+        exporter,
+        Some(gbm),
+        [Fourcc::Abgr8888, Fourcc::Argb8888],
+        render_formats,
+    );
+
+    let name = connector_name(&connector_info);
+    let (phys_w, phys_h) = connector_info.size().unwrap_or((0, 0));
+    let output = Output::new(
+        name,
+        PhysicalProperties {
+            size: (phys_w as i32, phys_h as i32).into(),
+            subpixel: Subpixel::Unknown,
+            make: "DRM".into(),
+            model: "Display".into(),
+        },
+    );
+    let _global = output.create_global::<AquaWM>(&data.state.display_handle);
+    output.set_preferred(wl_mode);
+    output.change_current_state(
+        Some(wl_mode),
+        Some(Transform::Normal),
+        None,
+        Some((0, 0).into()),
+    );
+
+    let drm_output = manager.initialize_output::<GlesRenderer, OutputElement<GlesRenderer>>(
+        crtc,
+        drm_mode,
+        &[connector_handle],
+        &output,
+        planes,
+        &mut renderer,
+        &DrmOutputRenderElements::default(),
+    )?;
+
+    let old_output = std::mem::replace(&mut data.state.output, output.clone());
+    data.state.space.unmap_output(&old_output);
+    data.state.space.map_output(&output, (0, 0));
+    data.state.arrange();
+
+    data.hardware = Some(HardwareBackend {
+        session: session.clone(),
+        renderer,
+        drm_output,
+        _manager: manager,
+        crtc,
+        vrr: false,
+        paused: false,
+    });
+
+    let handle = event_loop.handle();
+    handle.insert_source(
+        notifier,
+        move |event, _metadata: &mut Option<DrmEventMetadata>, data: &mut CalloopData| match event {
+            DrmEvent::VBlank(vblank_crtc) => {
+                let matches = data
+                    .hardware
+                    .as_ref()
+                    .map(|hw| hw.crtc == vblank_crtc && !hw.paused)
+                    .unwrap_or(false);
+                if matches {
+                    if let Some(hw) = data.hardware.as_mut() {
+                        let _ = hw.drm_output.frame_submitted();
+                    }
+                    render_hardware(data);
+                }
+            }
+            DrmEvent::Error(err) => error!("DRM event error: {err}"),
+        },
+    )?;
+    Ok(())
+}
+
+fn render_hardware(data: &mut CalloopData) {
+    let Some(hw) = data.hardware.as_mut() else {
+        return;
+    };
+    if hw.paused {
+        return;
+    }
+    let state = &mut data.state;
+    state.tick_animations();
+    state.ensure_wallpaper();
+    let Some(mode) = state.output.current_mode() else {
+        return;
+    };
+    let logical_size: Size<i32, Logical> = (mode.size.w, mode.size.h).into();
+    state.ensure_warnbar(logical_size.w);
+
+    // VRR: 0 off, 1 always, 2 fullscreen-only. Only commit on intent changes.
+    let vrr_want = match state.config.vrr {
+        1 => true,
+        2 => state
+            .views
+            .iter()
+            .any(|v| v.fullscreen && v.workspace == state.active_workspace && v.window.alive()),
+        _ => false,
+    };
+    if vrr_want != hw.vrr {
+        hw.vrr = vrr_want;
+        let result = hw
+            .drm_output
+            .with_compositor(|compositor| compositor.use_vrr(vrr_want));
+        if let Err(e) = result {
+            warn!("DRM VRR toggle failed: {e}");
+        }
+    }
+
+    let rendered = {
+        let elements = render::build_output_elements(&mut hw.renderer, state, logical_size);
+        match hw.drm_output.render_frame(
+            &mut hw.renderer,
+            &elements,
+            [0.055, 0.065, 0.09, 1.0],
+            FrameFlags::DEFAULT,
+        ) {
+            Ok(result) => {
+                let is_empty = result.is_empty;
+                drop(result);
+                if !is_empty {
+                    if let Err(e) = hw.drm_output.queue_frame(()) {
+                        warn!("DRM queue_frame failed: {e}");
+                    }
+                }
+                true
+            }
+            Err(e) => {
+                warn!("DRM render_frame failed: {e}");
+                false
+            }
+        }
+    };
+    if rendered {
+        let elapsed = state.start_time.elapsed();
+        let output = state.output.clone();
+        state.space.elements().for_each(|window| {
+            window.send_frame(&output, elapsed, Some(std::time::Duration::ZERO), |_, _| {
+                Some(output.clone())
+            })
+        });
+        state.space.refresh();
+        state.popups.cleanup();
+        let _ = state.display_handle.flush_clients();
+    }
+}
