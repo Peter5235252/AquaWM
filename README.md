@@ -51,8 +51,9 @@ configuration protocol, plus a built-in effects/decorations pipeline.
     wlr-data-control, ext-data-control, primary-selection and data_device,
     client drag-and-drop with icon rendering, `wlr-screencopy-v1` and
     `ext-image-copy-capture-v1` (wl_shm output capture with cursor option),
-    `wp_presentation`, `zwp_virtual_keyboard_v1` and
-    `zwlr_virtual_pointer_v1`;
+    `wp_presentation`, `zwp_virtual_keyboard_v1`,
+    `zwlr_virtual_pointer_v1`, `zwp_text_input_manager_v3` and
+    `zwp_input_method_manager_v2` (IME popup surfaces supported);
   - input: keyboard, pointer (absolute + relative motion), touch, scroll,
     touchpad gestures passed through grabs, client cursor images, pointer
     locks, keyboard shortcuts inhibitors, and session-lock input blocking;
@@ -184,9 +185,8 @@ NixOS: `nix develop`, `nix build`, or import `nixosModules.aquawm` and set
   drives a single logical scale of 1.0 (no scaling config/HiDPI layout yet);
   linux-dmabuf exposes a v3 format global without v4 per-surface feedback.
 - Screen capture supports `wl_shm` buffers only (no linux-dmabuf capture);
-  X11 drag-and-drop (XDnD) is not bridged to Wayland DnD. IME
-  (text-input/input-method), gamma control and tablet input are not
-  implemented yet. Presentation feedback is emitted for toplevel/layer/lock
+  X11 drag-and-drop (XDnD) is not bridged to Wayland DnD. Gamma control and
+  tablet input (tablet-v2) are not implemented yet. Presentation feedback is emitted for toplevel/layer/lock
   surfaces on each composed frame.
 - Window rules are evaluated at first commit and re-evaluated when
   app_id/class/title or config rules change. Removing a workspace rule leaves

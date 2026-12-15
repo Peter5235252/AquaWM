@@ -1234,6 +1234,27 @@ pub fn build_output_elements(
 
     render_layer_group(renderer, state, WlrLayer::Top, scale, &mut elements);
 
+    // Input-method popup surfaces (IME candidate windows).
+    for popup in &state.ime_popups {
+        if !popup.alive() {
+            continue;
+        }
+        let parent_loc = popup
+            .get_parent()
+            .map(|parent| parent.location.loc)
+            .unwrap_or_default();
+        let loc = (parent_loc + popup.location()).to_physical_precise_round(scale);
+        let els: Vec<WaylandSurfaceRenderElement<GlesRenderer>> = render_elements_from_surface_tree(
+            renderer,
+            popup.wl_surface(),
+            loc,
+            scale,
+            1.0,
+            Kind::Unspecified,
+        );
+        elements.extend(els.into_iter().map(OutputElement::Surface));
+    }
+
     // Fallback-config warning bar above windows and top layers.
     if state.warn_bar_active()
         && let Some(buffer) = &state.warnbar.buffer

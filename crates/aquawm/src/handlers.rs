@@ -31,10 +31,13 @@ use smithay::wayland::foreign_toplevel_list::{
 };
 use smithay::wayland::fractional_scale::{FractionalScaleHandler, with_fractional_scale};
 use smithay::wayland::idle_inhibit::IdleInhibitHandler;
+use smithay::wayland::input_method::{InputMethodHandler, PopupSurface as ImePopupSurface};
+use smithay::wayland::text_input::TextInputSeat;
 use smithay::wayland::keyboard_shortcuts_inhibit::{
     KeyboardShortcutsInhibitHandler, KeyboardShortcutsInhibitState, KeyboardShortcutsInhibitor,
 };
 use smithay::wayland::pointer_constraints::{PointerConstraintsHandler, with_pointer_constraint};
+use smithay::wayland::seat::WaylandFocus;
 use smithay::wayland::session_lock::{
     LockSurface, SessionLockHandler, SessionLockManagerState, SessionLocker,
 };
@@ -160,6 +163,7 @@ impl SeatHandler for AquaWM {
         let dh = &self.display_handle;
         let client = focused.and_then(|s| dh.get_client(s.id()).ok());
         set_data_device_focus(dh, seat, client);
+        seat.text_input().set_focus(focused.cloned());
     }
 }
 
@@ -323,6 +327,35 @@ impl IdleInhibitHandler for AquaWM {
 
     fn uninhibit(&mut self, surface: WlSurface) {
         self.idle_inhibitors.retain(|s| *s != surface);
+    }
+}
+
+impl InputMethodHandler for AquaWM {
+    fn new_popup(&mut self, surface: ImePopupSurface) {
+        self.ime_popups.retain(|p| p.alive());
+        if !self.ime_popups.contains(&surface) {
+            self.ime_popups.push(surface);
+        }
+    }
+
+    fn dismiss_popup(&mut self, surface: ImePopupSurface) {
+        self.ime_popups.retain(|p| *p != surface);
+    }
+
+    fn popup_repositioned(&mut self, _surface: ImePopupSurface) {}
+
+    fn parent_geometry(&self, parent: &WlSurface) -> smithay::utils::Rectangle<i32, Logical> {
+        let idx = self.views.iter().position(|v| {
+            v.window
+                .wl_surface()
+                .map(|s| s.as_ref() == parent)
+                .unwrap_or(false)
+        });
+        if let Some(idx) = idx {
+            let v = &self.views[idx];
+            return smithay::utils::Rectangle::new((v.x, v.y).into(), (v.w, v.h).into());
+        }
+        smithay::utils::Rectangle::default()
     }
 }
 
@@ -897,6 +930,8 @@ smithay::delegate_pointer_constraints!(AquaWM);
 smithay::delegate_session_lock!(AquaWM);
 smithay::delegate_virtual_keyboard_manager!(AquaWM);
 smithay::delegate_presentation!(AquaWM);
+smithay::delegate_text_input_manager!(AquaWM);
+smithay::delegate_input_method_manager!(AquaWM);
 smithay::delegate_shm!(AquaWM);
 smithay::delegate_seat!(AquaWM);
 smithay::delegate_data_device!(AquaWM);

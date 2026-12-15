@@ -44,6 +44,7 @@ use smithay::wayland::dmabuf::{DmabufGlobal, DmabufState};
 use smithay::wayland::foreign_toplevel_list::{ForeignToplevelHandle, ForeignToplevelListState};
 use smithay::wayland::fractional_scale::FractionalScaleManagerState;
 use smithay::wayland::idle_inhibit::IdleInhibitManagerState;
+use smithay::wayland::input_method::{InputMethodManagerState, PopupSurface};
 use smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState;
 use smithay::wayland::output::OutputManagerState;
 use smithay::wayland::pointer_constraints::PointerConstraintsState;
@@ -63,6 +64,7 @@ use smithay::wayland::shell::wlr_layer::{
 use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
 use smithay::wayland::shell::xdg::{ToplevelSurface, XdgShellState, XdgToplevelSurfaceData};
 use smithay::wayland::shm::ShmState;
+use smithay::wayland::text_input::TextInputManagerState;
 use smithay::wayland::viewporter::ViewporterState;
 use smithay::wayland::virtual_keyboard::VirtualKeyboardManagerState;
 use smithay::wayland::xdg_activation::XdgActivationState;
@@ -292,6 +294,9 @@ pub struct AquaWM {
     pub virtual_keyboard_manager_state: VirtualKeyboardManagerState,
     pub presentation_state: PresentationState,
     pub presentation_seq: u64,
+    pub text_input_manager_state: TextInputManagerState,
+    pub input_method_manager_state: InputMethodManagerState,
+    pub ime_popups: Vec<PopupSurface>,
 }
 
 fn toplevel_meta(toplevel: &ToplevelSurface) -> (String, String) {
@@ -440,6 +445,8 @@ impl AquaWM {
         let virtual_keyboard_manager_state =
             VirtualKeyboardManagerState::new::<Self, _>(dh, |_| true);
         let presentation_state = PresentationState::new::<Self>(dh, 1);
+        let text_input_manager_state = TextInputManagerState::new::<Self>(dh);
+        let input_method_manager_state = InputMethodManagerState::new::<Self, _>(dh, |_| true);
         let xdg_shell_state = XdgShellState::new::<Self>(dh);
         let shm_state = ShmState::new::<Self>(dh, vec![]);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(dh);
@@ -608,6 +615,9 @@ impl AquaWM {
             virtual_keyboard_manager_state,
             presentation_state,
             presentation_seq: 0,
+            text_input_manager_state,
+            input_method_manager_state,
+            ime_popups: Vec::new(),
         })
     }
 
