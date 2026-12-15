@@ -1,6 +1,23 @@
 #!/bin/sh
-# Login-manager session wrapper: export the desktop name and exec the binary.
+# Login-manager session wrapper: export the desktop name and exec the compositor.
 export XDG_CURRENT_DESKTOP=aquawm
 export XDG_SESSION_DESKTOP=aquawm
 export XDG_SESSION_TYPE=wayland
+
+# A login-manager session must own the DRM/KMS seat. Drop stale greeter
+# display variables so nested-session detection cannot pick the winit backend.
+unset WAYLAND_DISPLAY DISPLAY
+
+# Use the hardware backend unless the caller explicitly passed --backend.
+backend_given=0
+for arg in "$@"; do
+    if [ "$arg" = "--backend" ]; then
+        backend_given=1
+        break
+    fi
+done
+if [ "$backend_given" -eq 0 ]; then
+    set -- --backend udev "$@"
+fi
+
 exec aquawm "$@"
