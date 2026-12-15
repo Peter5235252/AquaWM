@@ -25,6 +25,7 @@ use smithay::reexports::drm::control::{Device as _, ModeTypeFlags, connector, cr
 use smithay::reexports::input::{DeviceCapability, Libinput};
 use smithay::reexports::rustix::fs::OFlags;
 use smithay::utils::{DeviceFd, IsAlive, Logical, Size, Transform};
+use smithay::wayland::tablet_manager::{TabletDescriptor, TabletSeatTrait};
 use tracing::{error, info, warn};
 
 type Allocator = GbmAllocator<DrmDeviceFd>;
@@ -112,6 +113,7 @@ pub struct HardwareBackend {
     pub applied_mode: ModeInfo,
     pub vrr: bool,
     pub paused: bool,
+    pub fd: DrmDeviceFd,
 }
 
 fn connector_name(info: &connector::Info) -> String {
@@ -144,11 +146,19 @@ pub fn init_udev(
     event_loop.handle().insert_source(
         libinput_backend,
         |mut event, _, data: &mut CalloopData| {
-            if let InputEvent::DeviceAdded { device } = &mut event
-                && device.has_capability(DeviceCapability::Keyboard)
-                && let Some(led_state) = data.state.seat.get_keyboard().map(|k| k.led_state())
-            {
-                device.led_update(led_state.into());
+            if let InputEvent::DeviceAdded { device } = &mut event {
+                if device.has_capability(DeviceCapability::Keyboard)
+                    && let Some(led_state) = data.state.seat.get_keyboard().map(|k| k.led_state())
+                {
+                    device.led_update(led_state.into());
+                }
+                if device.has_capability(DeviceCapability::TabletTool) {
+                    let desc = TabletDescriptor::from(&*device);
+                    let tablet_seat = data.state.seat.tablet_seat();
+                    let handle = tablet_seat
+                        .add_tablet::<crate::state::AquaWM>(&data.state.display_handle, &desc);
+                    data.state.tablet_handle = Some(handle);
+                }
             }
             data.state.process_input_event(event);
             data.request_redraw();
@@ -179,6 +189,7 @@ pub fn init_udev(
                 if let Some(Err(e)) = reactivate {
                     warn!("DRM session reactivation failed: {e}");
                 }
+                apply_gamma(data);
                 render_hardware(data);
             }
         },
@@ -237,6 +248,7 @@ fn create_and_store_hardware(
     )?;
     let fd = DrmDeviceFd::new(DeviceFd::from(fd_owned));
     let (drm, notifier) = DrmDevice::new(fd.clone(), true)?;
+    let gamma_fd = fd.clone();
 
     // Pick the first connected connector with modes and the first CRTC.
     let resources = drm.resource_handles()?;
@@ -253,6 +265,13 @@ fn create_and_store_hardware(
         return Err("no connected connector with modes".into());
     };
     let crtc = *resources.crtcs().first().ok_or("no CRTC available")?;
+    let gamma_size = fd
+        .get_crtc(crtc)
+        .map(|info| info.gamma_length())
+        .unwrap_or(0);
+    if gamma_size > 0 {
+        data.state.gamma_size = gamma_size;
+    }
     let name = connector_name(&connector_info);
     let mode_list = connector_info.modes().to_vec();
     let mode_infos: Vec<ModeInfo> = mode_list
@@ -353,6 +372,7 @@ fn create_and_store_hardware(
         },
         vrr: false,
         paused: false,
+        fd: gamma_fd,
     });
 
     let handle = event_loop.handle();
@@ -425,6 +445,9 @@ pub fn sync_output_mode(data: &mut CalloopData) {
             data.state.shaders.shadow = None;
             smithay::desktop::layer_map_for_output(&data.state.output).arrange();
             data.state.arrange();
+            if data.state.gamma_lut.is_some() {
+                data.state.gamma_dirty = true;
+            }
         }
         Err(e) => {
             warn!(
@@ -433,6 +456,53 @@ pub fn sync_output_mode(data: &mut CalloopData) {
             );
             hw.applied_mode = desired;
         }
+    }
+}
+
+/// Apply the pending gamma LUT to the DRM CRTC if it changed.
+pub(crate) fn apply_gamma(data: &mut CalloopData) {
+    let Some(lut) = data.state.gamma_lut.clone() else {
+        // Reset to a linear ramp when the control was destroyed.
+        if data.state.gamma_dirty {
+            data.state.gamma_dirty = false;
+            if let Some(hw) = data.hardware.as_mut()
+                && !hw.paused
+                && let Ok(info) = hw.fd.get_crtc(hw.crtc)
+            {
+                let len = info.gamma_length() as usize;
+                if len > 0 {
+                    let linear: Vec<u16> = (0..len)
+                        .map(|i| ((i as u64 * 65535) / (len as u64 - 1).max(1)) as u16)
+                        .collect();
+                    let _ = hw.fd.set_gamma(hw.crtc, &linear, &linear, &linear);
+                }
+            }
+        }
+        return;
+    };
+    if !data.state.gamma_dirty {
+        return;
+    }
+    data.state.gamma_dirty = false;
+    let Some(hw) = data.hardware.as_mut() else {
+        return;
+    };
+    if hw.paused {
+        return;
+    }
+    let len = match hw.fd.get_crtc(hw.crtc) {
+        Ok(info) => info.gamma_length() as usize,
+        Err(e) => {
+            warn!("gamma: cannot query CRTC: {e}");
+            return;
+        }
+    };
+    if len == 0 || lut.red.len() != len || lut.green.len() != len || lut.blue.len() != len {
+        warn!("gamma: table size mismatch (hardware {len})");
+        return;
+    }
+    if let Err(e) = hw.fd.set_gamma(hw.crtc, &lut.red, &lut.green, &lut.blue) {
+        warn!("gamma: set_gamma failed: {e}");
     }
 }
 

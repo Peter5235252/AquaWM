@@ -932,6 +932,7 @@ smithay::delegate_virtual_keyboard_manager!(AquaWM);
 smithay::delegate_presentation!(AquaWM);
 smithay::delegate_text_input_manager!(AquaWM);
 smithay::delegate_input_method_manager!(AquaWM);
+smithay::delegate_tablet_manager!(AquaWM);
 smithay::delegate_shm!(AquaWM);
 smithay::delegate_seat!(AquaWM);
 smithay::delegate_data_device!(AquaWM);

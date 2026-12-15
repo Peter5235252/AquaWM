@@ -4,7 +4,8 @@ use crate::state::AquaWM;
 use smithay::backend::input::{
     AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent,
     KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
-    TouchEvent,
+    ProximityState, TabletToolButtonEvent, TabletToolDescriptor, TabletToolEvent,
+    TabletToolProximityEvent, TabletToolTipEvent, TabletToolTipState, TouchEvent,
 };
 use smithay::input::keyboard::FilterResult;
 use smithay::input::pointer::{AxisFrame, ButtonEvent, MotionEvent, RelativeMotionEvent};
@@ -14,8 +15,42 @@ use smithay::utils::SERIAL_COUNTER;
 use smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitorSeat;
 use smithay::wayland::pointer_constraints::{PointerConstraint, with_pointer_constraint};
 use smithay::wayland::seat::WaylandFocus;
+use smithay::wayland::tablet_manager::{TabletSeatTrait, TabletToolHandle};
 
 impl AquaWM {
+    fn tablet_tool_handle(&mut self, desc: &TabletToolDescriptor) -> Option<TabletToolHandle> {
+        if let Some(handle) = self.tablet_tools.get(desc) {
+            return Some(handle.clone());
+        }
+        let dh = self.display_handle.clone();
+        let tablet_seat = self.seat.tablet_seat();
+        let handle = tablet_seat.add_tool::<Self>(self, &dh, desc);
+        self.tablet_tools.insert(desc.clone(), handle.clone());
+        Some(handle)
+    }
+
+    fn focus_view_for_surface(&mut self, surface: &WlSurface) {
+        if let Some(idx) = self.views.iter().position(|v| {
+            v.window
+                .wl_surface()
+                .map(|s| s.as_ref() == surface)
+                .unwrap_or(false)
+        }) {
+            let id = self.views[idx].id;
+            if !self.views[idx].unmanaged {
+                self.focus_view(Some(id));
+            }
+        }
+    }
+
+    fn tablet_tool<B: InputBackend>(
+        &mut self,
+        event: &impl TabletToolEvent<B>,
+    ) -> Option<TabletToolHandle> {
+        let desc = event.tool();
+        self.tablet_tool_handle(&desc)
+    }
+
     /// True when the currently focused surface holds an active locked-pointer
     /// constraint. Inactive constraints are activated on first motion.
     fn pointer_locked(&self) -> bool {
@@ -327,6 +362,94 @@ impl AquaWM {
                 if let Some(touch) = self.seat.get_touch() {
                     touch.frame(self);
                 }
+            }
+            InputEvent::TabletToolProximity { event } => {
+                let Some(tablet) = self.tablet_handle.clone() else {
+                    return;
+                };
+                let Some(tool) = self.tablet_tool(&event) else {
+                    return;
+                };
+                let Some(output_geo) = self.space.output_geometry(&self.output) else {
+                    return;
+                };
+                let pos = event.position_transformed(output_geo.size) + output_geo.loc.to_f64();
+                let time = event.time_msec();
+                match event.state() {
+                    ProximityState::In => {
+                        let focus = self.surface_under(pos);
+                        if let Some((surface, _)) = &focus {
+                            self.focus_view_for_surface(surface);
+                        }
+                        if let Some((surface, location)) = focus {
+                            let serial = SERIAL_COUNTER.next_serial();
+                            tool.proximity_in(pos, (surface, location), &tablet, serial, time);
+                        }
+                    }
+                    ProximityState::Out => tool.proximity_out(time),
+                }
+            }
+            InputEvent::TabletToolAxis { event } => {
+                let Some(tablet) = self.tablet_handle.clone() else {
+                    return;
+                };
+                let Some(tool) = self.tablet_tool(&event) else {
+                    return;
+                };
+                let Some(output_geo) = self.space.output_geometry(&self.output) else {
+                    return;
+                };
+                let pos = event.position_transformed(output_geo.size) + output_geo.loc.to_f64();
+                self.pointer_location = pos;
+                if event.pressure_has_changed() {
+                    tool.pressure(event.pressure());
+                }
+                if event.distance_has_changed() {
+                    tool.distance(event.distance());
+                }
+                if event.tilt_has_changed() {
+                    tool.tilt(event.tilt());
+                }
+                if event.rotation_has_changed() {
+                    tool.rotation(event.rotation());
+                }
+                if event.slider_has_changed() {
+                    tool.slider_position(event.slider_position());
+                }
+                if event.wheel_has_changed() {
+                    tool.wheel(event.wheel_delta(), event.wheel_delta_discrete());
+                }
+                let focus = self.surface_under(pos);
+                if let Some((surface, _)) = &focus {
+                    self.focus_view_for_surface(surface);
+                }
+                let serial = SERIAL_COUNTER.next_serial();
+                tool.motion(pos, focus, &tablet, serial, event.time_msec());
+            }
+            InputEvent::TabletToolTip { event } => {
+                let Some(tool) = self.tablet_tool(&event) else {
+                    return;
+                };
+                let time = event.time_msec();
+                match event.tip_state() {
+                    TabletToolTipState::Down => {
+                        let serial = SERIAL_COUNTER.next_serial();
+                        tool.tip_down(serial, time);
+                    }
+                    TabletToolTipState::Up => tool.tip_up(time),
+                }
+            }
+            InputEvent::TabletToolButton { event } => {
+                let Some(tool) = self.tablet_tool(&event) else {
+                    return;
+                };
+                let serial = SERIAL_COUNTER.next_serial();
+                tool.button(
+                    event.button(),
+                    event.button_state(),
+                    serial,
+                    event.time_msec(),
+                );
             }
             _ => {}
         }

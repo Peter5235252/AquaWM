@@ -1,5 +1,6 @@
 //! AquaWM compositor entry point (nested Smithay/winit MVP).
 
+mod gamma;
 mod grabs;
 mod handlers;
 mod imagecopy;
@@ -203,6 +204,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Err(e) = display.flush_clients() {
                 tracing::error!("wayland flush error: {e}");
             }
+            crate::udev::apply_gamma(data);
             data.request_redraw();
             Ok(smithay::reexports::calloop::PostAction::Continue)
         },

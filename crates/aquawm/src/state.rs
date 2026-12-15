@@ -1,6 +1,7 @@
 //! Core compositor state: views/tiling, configuration application, protocol
 //! request dispatch, and action handling.
 
+use crate::gamma::GammaControlManagerState;
 use crate::imagecopy::{ImageCopyCaptureState, PendingExtCapture};
 use crate::screencopy::{PendingScreencopy, ScreencopyState};
 use crate::virtual_input::VirtualPointerManagerState;
@@ -23,6 +24,7 @@ use aquawm_proto::{
 use serde_json::Value;
 use smithay::backend::allocator::Fourcc;
 use smithay::backend::allocator::format::FormatSet;
+use smithay::backend::input::TabletToolDescriptor;
 use smithay::backend::renderer::element::memory::MemoryRenderBuffer;
 use smithay::backend::renderer::gles::GlesTexture;
 use smithay::desktop::{
@@ -35,6 +37,7 @@ use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
 use smithay::reexports::calloop::channel;
 use smithay::reexports::calloop::{EventLoop, LoopHandle, LoopSignal};
 use smithay::reexports::wayland_protocols::wp::presentation_time::server::wp_presentation_feedback;
+use smithay::reexports::wayland_protocols_wlr::gamma_control::v1::server::zwlr_gamma_control_v1::ZwlrGammaControlV1;
 use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{IsAlive, Logical, Point, SERIAL_COUNTER, Size, Transform};
@@ -64,12 +67,14 @@ use smithay::wayland::shell::wlr_layer::{
 use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
 use smithay::wayland::shell::xdg::{ToplevelSurface, XdgShellState, XdgToplevelSurfaceData};
 use smithay::wayland::shm::ShmState;
+use smithay::wayland::tablet_manager::{TabletHandle, TabletManagerState, TabletToolHandle};
 use smithay::wayland::text_input::TextInputManagerState;
 use smithay::wayland::viewporter::ViewporterState;
 use smithay::wayland::virtual_keyboard::VirtualKeyboardManagerState;
 use smithay::wayland::xdg_activation::XdgActivationState;
 use smithay::wayland::xwayland_shell::XWaylandShellState;
 use smithay::xwayland::{X11Surface, X11Wm};
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
@@ -297,6 +302,21 @@ pub struct AquaWM {
     pub text_input_manager_state: TextInputManagerState,
     pub input_method_manager_state: InputMethodManagerState,
     pub ime_popups: Vec<PopupSurface>,
+    pub gamma_control_manager_state: GammaControlManagerState,
+    pub gamma_control: Option<ZwlrGammaControlV1>,
+    pub gamma_lut: Option<GammaLut>,
+    pub gamma_dirty: bool,
+    pub gamma_size: u32,
+    pub tablet_manager_state: TabletManagerState,
+    pub tablet_handle: Option<TabletHandle>,
+    pub tablet_tools: HashMap<TabletToolDescriptor, TabletToolHandle>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GammaLut {
+    pub red: Vec<u16>,
+    pub green: Vec<u16>,
+    pub blue: Vec<u16>,
 }
 
 fn toplevel_meta(toplevel: &ToplevelSurface) -> (String, String) {
@@ -447,6 +467,8 @@ impl AquaWM {
         let presentation_state = PresentationState::new::<Self>(dh, 1);
         let text_input_manager_state = TextInputManagerState::new::<Self>(dh);
         let input_method_manager_state = InputMethodManagerState::new::<Self, _>(dh, |_| true);
+        let gamma_control_manager_state = GammaControlManagerState::new(dh);
+        let tablet_manager_state = TabletManagerState::new::<Self>(dh);
         let xdg_shell_state = XdgShellState::new::<Self>(dh);
         let shm_state = ShmState::new::<Self>(dh, vec![]);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(dh);
@@ -618,6 +640,14 @@ impl AquaWM {
             text_input_manager_state,
             input_method_manager_state,
             ime_popups: Vec::new(),
+            gamma_control_manager_state,
+            gamma_control: None,
+            gamma_lut: None,
+            gamma_dirty: false,
+            gamma_size: 256,
+            tablet_manager_state,
+            tablet_handle: None,
+            tablet_tools: HashMap::new(),
         })
     }
 
