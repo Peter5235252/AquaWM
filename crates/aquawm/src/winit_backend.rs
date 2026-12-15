@@ -2,6 +2,7 @@
 
 use crate::CalloopData;
 use crate::render;
+use smithay::backend::renderer::ImportDma;
 use smithay::backend::renderer::damage::OutputDamageTracker;
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::winit::{self, WinitEvent};
@@ -18,12 +19,14 @@ pub fn init_winit(
     event_loop: &mut EventLoop<CalloopData>,
     data: &mut CalloopData,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let state = &mut data.state;
     let attributes = WinitWindow::default_attributes()
         .with_title("aquawm")
         .with_inner_size(LogicalSize::new(1280.0, 800.0))
         .with_visible(true);
     let (mut backend, winit) = winit::init_from_attributes::<GlesRenderer>(attributes)?;
+    let dmabuf_formats = backend.renderer().dmabuf_formats();
+    data.state.enable_dmabuf(dmabuf_formats);
+    let state = &mut data.state;
 
     let mode = Mode {
         size: backend.window_size(),

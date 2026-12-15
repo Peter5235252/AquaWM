@@ -9,12 +9,13 @@ mod udev;
 mod winit_backend;
 
 use aquawm_config::{ConfigProgram, default_socket_path};
-use aquawm_core::config::default_config_path;
+use aquawm_core::config::resolve_config_path;
 use aquawm_egl::WaylandSource;
 use clap::Parser;
 use handlers::ClientState;
 use smithay::reexports::calloop::EventLoop;
 use smithay::reexports::calloop::channel;
+use smithay::reexports::calloop::timer::{TimeoutAction, Timer};
 use smithay::reexports::wayland_server::{Display, DisplayHandle};
 use smithay::wayland::selection::SelectionTarget;
 use smithay::wayland::socket::ListeningSocketSource;
@@ -23,15 +24,45 @@ use smithay::xwayland::xwm::{
     Reorder, ResizeEdge as XwmResizeEdge, WmWindowProperty, X11Window, XwmId,
 };
 use smithay::xwayland::{X11Surface, X11Wm, XWayland, XWaylandEvent, XwmHandler};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::OwnedFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 
 pub struct CalloopData {
     pub state: state::AquaWM,
     pub hardware: Option<udev::HardwareBackend>,
     pub pending_command: Option<String>,
+    pub redraw_queued: bool,
+}
+
+impl CalloopData {
+    /// Ask the hardware backend to render a frame soon (no-op for winit,
+    /// which drives redraws from its own event source).
+    pub fn request_redraw(&mut self) {
+        self.request_redraw_after(Duration::from_millis(1));
+    }
+
+    pub fn request_redraw_after(&mut self, delay: Duration) {
+        if self.hardware.is_none() || self.redraw_queued {
+            return;
+        }
+        self.redraw_queued = true;
+        let handle = self.state.loop_handle.clone();
+        let inserted = handle.insert_source(
+            Timer::from_duration(delay),
+            |_, _, data: &mut CalloopData| {
+                data.redraw_queued = false;
+                crate::udev::render_hardware(data);
+                TimeoutAction::Drop
+            },
+        );
+        if inserted.is_err() {
+            self.redraw_queued = false;
+        }
+    }
 }
 
 #[derive(Parser, Debug)]
@@ -122,7 +153,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     )?;
 
-    let default_path = default_config_path();
+    let default_path = resolve_config_path(Path::new(""));
+    let default_executable = default_path.is_file()
+        && std::fs::metadata(&default_path)
+            .map(|meta| meta.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false);
     let (mut program, config_path) = match cli.config_prog {
         Some(prog) => {
             let mut cp = ConfigProgram::new(&prog);
@@ -131,7 +166,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             (Some(cp), prog)
         }
-        None if !cli.no_config && default_path.exists() => (
+        None if !cli.no_config && default_executable => (
             Some(ConfigProgram::new(&default_path)),
             default_path.clone(),
         ),
@@ -165,6 +200,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Err(e) = display.flush_clients() {
                 tracing::error!("wayland flush error: {e}");
             }
+            data.request_redraw();
             Ok(smithay::reexports::calloop::PostAction::Continue)
         },
     )?;
@@ -173,6 +209,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         state,
         hardware: None,
         pending_command,
+        redraw_queued: false,
     };
     // XWayland: spawn the server and attach our X11 window manager once it is
     // ready. The config program is started once `DISPLAY` is known (or right

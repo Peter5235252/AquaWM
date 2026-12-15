@@ -22,9 +22,11 @@ configuration protocol, plus a built-in effects/decorations pipeline.
 
 ## Workspace
 
-- `crates/aquawm-core` — config model + validation, tiling layouts, layers
-  rules, effects config, image decoding (`image`), warning-bar fonts
-  (`fontdb` + `fontdue`), path/watch helpers. Pure logic, heavily unit-tested.
+- `crates/aquawm-core` — config model + validation, tiling layouts, exact
+  gap geometry, layer geometry, rules with substring/exact/glob matching and
+  case-insensitivity, effects config, image decoding (`image`), warning-bar
+  fonts (`fontdb` + `fontdue`), path/watch helpers. Pure logic, heavily
+  unit-tested.
 - `crates/aquawm-proto` — JSON-RPC 2.0 protocol types, events, NDJSON framing.
 - `crates/aquawm-config` — config broker thread: Unix socket server, client
   threads, config program spawn/watch/debounce/restart with crash-loop
@@ -34,28 +36,41 @@ configuration protocol, plus a built-in effects/decorations pipeline.
 - `crates/aquawm` — the compositor binary:
   - Smithay + calloop + pure-Rust `wayland-server`, winit/GLES nested backend
     and udev/DRM/GBM/libseat/libinput hardware backend;
-  - xdg-shell toplevels/tiling (master, dwindle, grid, monocle), workspaces,
-    floating, focus cycle, rules, state protocol, actions;
+  - xdg-shell toplevels/tiling (master, dwindle, grid, monocle), workspaces
+    with per-workspace layouts, floating, maximized, fullscreen (full output),
+    sticky windows, exact odd/even gaps, MRU focus history and Alt-Tab-style
+    MRU cycling, swap/master-resize actions, window rules, state protocol,
+    actions, and explicit xdg-shell popup grabs (pointer + keyboard);
   - layer-shell (`wlr-layer-shell`) with exclusive zones, layer popups,
     frame callbacks, and pointer/keyboard focus forwarding (exclusive and
     on-demand keyboard interactivity);
+  - protocol support: linux-dmabuf-v1 (v3 global advertising renderer
+    formats), viewporter, fractional-scale, xdg-decoration, xdg-activation,
+    wp_cursor_shape, pointer-constraints + relative-pointer, idle-inhibit,
+    keyboard-shortcuts-inhibit, ext-session-lock, ext-foreign-toplevel-list,
+    wlr-data-control, ext-data-control, primary-selection and data_device;
+  - input: keyboard, pointer (absolute + relative motion), touch, scroll,
+    touchpad gestures passed through grabs, client cursor images, pointer
+    locks, keyboard shortcuts inhibitors, and session-lock input blocking;
   - clipboard: data_device, primary selection, wlr-data-control and
     ext-data-control, with bidirectional XWayland clipboard/primary bridging;
   - XWayland with an X11 WM (`X11Wm`/`XwmHandler`) sharing the same tiling,
-    float, fullscreen, workspace and rule flows; X11 keyboard focus, close,
-    title/class notifications, override-redirect handling, and rule
+    float, fullscreen, maximize, workspace and rule flows; X11 keyboard focus,
+    close, title/class notifications, override-redirect handling, and rule
     re-evaluation; `--no-xwayland` to disable X11 support;
   - rendering pipeline: cover-fit wallpaper, background/bottom/top/overlay
     layer-shell surfaces (including popups), rounded-corner windows (offscreen
-    texture + signed-distance shader), animated focus-border colors, soft
-    rounded drop shadows (floating only or `all_windows`), configurable window
-    and inactive opacity, frosted-glass backdrop blur (multi-pass blur of the
-    background/wallpaper and lower layers), fallback warning bar, software
-    cursor (client cursor images supported);
+    texture + signed-distance shader, cached/reused per-window textures),
+    animated focus-border colors, soft rounded drop shadows (floating only or
+    `all_windows`), configurable window and inactive opacity, **Dual Kawase
+    blur** with progressive half-resolution downsample/upsample passes, true
+    backdrop blur behind translucent windows (opaque windows composited into
+    the blurred backdrop), fallback warning bar, software cursor (client
+    cursor images supported);
   - animations: eased window move interpolation, window open fade, window
-    close fade from the last rendered frame, workspace-switch slide/fade, and
-    focus-border color transitions; curves `linear`, `ease-out`, `ease-in-out`
-    and `spring`;
+    close fade from the last rendered frame, direction-aware workspace-switch
+    slide/fade with previous-workspace frame ghosts, and focus-border color
+    transitions; curves `linear`, `ease-out`, `ease-in-out` and `spring`;
   - outputs and lifecycle: DRM fixed modes from `config.outputs` (listed modes
     preferred, exact connector name then wildcard, omitted fields fall back to
     preferred; unknown modes fall back to preferred), VRR toggling (`vrr = 1`
@@ -86,12 +101,22 @@ over newline-delimited JSON.
   quick crash loops are throttled with exponential backoff.
 - Methods: `apply_config`, `get_state`, `spawn`, `run_action`,
   `close_window`, `focus_window`, `move_window`, `set_window_floating`,
-  `switch_workspace`, `quit`.
+  `switch_workspace`, `quit`. `close_window` handles both Wayland and X11
+  windows.
 - Events: `window_opened`, `window_closed`, `window_title_changed`,
   `focus_changed`, `workspace_changed`, `layout_changed`, `xwayland_ready`,
   `output_added`, `output_removed`, `config_applied`, `config_error`,
   `reload_requested`, `binding_pressed`, `shutdown`.
-- State snapshots include `x11_display` once XWayland is ready.
+- State snapshots include `x11_display` once XWayland is ready, plus
+  `maximized`/`sticky` per window and the active workspace's layout.
+- Rules accept `floating`, `workspace`, `fullscreen`, `maximized`, `sticky`,
+  `opacity`, and `border_color`; `match` fields support `ignore_case` and
+  `match_mode` (`substring`, `exact`, `glob` with `*`/`?`).
+- Built-in keybinding actions include `focus-next`/`focus-prev` (MRU
+  Alt-Tab cycling, cleared on key release), `focus-last`,
+  `toggle-fullscreen`, `toggle-maximized`, `toggle-sticky`,
+  `layout <name>`, `grow-master`/`shrink-master`, `swap-next`/`swap-prev`,
+  and `workspace-next`/`workspace-prev`.
 - Snapshot validation is atomic: invalid snapshots return `CONFIG_INVALID`
   with per-field messages and leave the previous config untouched.
 - Workspace indices in protocol state/commands are zero-based; legacy
@@ -115,6 +140,13 @@ display. The config socket is printed at startup; control it with:
 aquawm-ctl --socket <sock> state
 aquawm-ctl --socket <sock> apply examples/config.json
 aquawm-ctl --socket <sock> action cycle-layout
+aquawm-ctl --socket <sock> action layout grid
+aquawm-ctl --socket <sock> action toggle-fullscreen
+aquawm-ctl --socket <sock> close <id>
+aquawm-ctl --socket <sock> focus <id>
+aquawm-ctl --socket <sock> move <id> <workspace>
+aquawm-ctl --socket <sock> float <id>
+aquawm-ctl --socket <sock> switch-workspace <workspace>
 aquawm-ctl --socket <sock> quit
 ```
 
@@ -144,11 +176,15 @@ NixOS: `nix develop`, `nix build`, or import `nixosModules.aquawm` and set
 - XWayland is spawned eagerly at startup (idle until an X11 client connects)
   unless `--no-xwayland` is passed; true lazy spawn on first X connection is
   not implemented.
-- Explicit xdg-shell popup grabs (pointer/keyboard grab on popups) are not
-  implemented; layer-shell keyboard interactivity and pointer focus are.
+- Fractional-scale/viewporter globals are advertised but the compositor still
+  drives a single logical scale of 1.0 (no scaling config/HiDPI layout yet);
+  linux-dmabuf exposes a v3 format global without v4 per-surface feedback.
+- Drag-and-drop, screen capture (`wlr-screencopy` / image-copy-capture), IME
+  (text-input/input-method), virtual pointer/keyboard, gamma control and
+  tablet input are not implemented yet.
 - Window rules are evaluated at first commit and re-evaluated when
-  app_id/class/title or config rules change, only adjusting geometry when the
-  matching rule outcome changes.
+  app_id/class/title or config rules change. Removing a workspace rule leaves
+  the window on its current workspace instead of restoring the previous one.
 
 ## License
 
@@ -163,8 +199,11 @@ cargo fmt --all -- --check
 ./scripts/check-no-unsafe.sh
 ```
 
-The test suite covers core geometry/config/protocol logic, animation curves
+The test suite covers core geometry/config/protocol logic including exact
+odd/even gaps, richer rules and match modes, new actions, animation curves
 and colors, config broker spawning/watching/throttling, deferred config
 program startup, CLI end-to-end flows, a Python config program, and error
-handling. Nested runtime checks also cover XWayland windows, title/class rule
-re-evaluation, bidirectional X11 clipboard bridging, and signal shutdown.
+handling. Nested runtime checks also cover Wayland protocol globals,
+XWayland windows, rich rule outcomes, MRU focus restoration on close,
+per-window actions, bidirectional X11 clipboard bridging, and signal
+shutdown.

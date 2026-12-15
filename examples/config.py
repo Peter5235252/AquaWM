@@ -53,6 +53,10 @@ def build_config():
             # {"match": {"app_id": "firefox"}, "workspace": 2},
             # {"match": {"title": "Picture-in-Picture"}, "floating": True},
             # {"match": {"xwayland": True}, "floating": True},
+            # {"match": {"app_id": "mpv", "match_mode": "exact", "ignore_case": True},
+            #  "opacity": 0.85, "border_color": "#ff8800"},
+            # {"match": {"title": "*Picture*", "match_mode": "glob"},
+            #  "floating": True, "sticky": True},
         ],
         # Eye candy (live-applied):
         "decorations": {
@@ -79,6 +83,7 @@ def build_config():
             "workspace_switch": True,
         },
         "effects": {
+            # Dual Kawase blur (radius controls tap spacing, passes 1..4)
             "blur": {"enabled": False, "radius": 12, "passes": 2},
             "window_opacity": 1.0,
             "inactive_opacity": 1.0,

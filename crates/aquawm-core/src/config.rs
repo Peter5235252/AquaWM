@@ -49,11 +49,22 @@ pub enum Action {
     Quit,
     FocusNext,
     FocusPrev,
+    FocusLast,
     ToggleFloating,
+    ToggleFullscreen,
+    ToggleMaximized,
+    ToggleSticky,
     CycleLayout,
+    Layout(Layout),
+    GrowMaster,
+    ShrinkMaster,
+    SwapNext,
+    SwapPrev,
     ReloadConfig,
     Workspace(u8),
     MoveToWorkspace(u8),
+    WorkspaceNext,
+    WorkspacePrev,
     Spawn { argv: Vec<String> },
     Notify { name: String },
 }
@@ -68,9 +79,20 @@ impl Action {
                 | "quit"
                 | "focus-next"
                 | "focus-prev"
+                | "focus-last"
                 | "toggle-floating"
+                | "toggle-fullscreen"
+                | "toggle-maximized"
+                | "toggle-sticky"
                 | "workspace"
                 | "move-to-workspace"
+                | "workspace-next"
+                | "workspace-prev"
+                | "swap-next"
+                | "swap-prev"
+                | "grow-master"
+                | "shrink-master"
+                | "layout"
                 | "reload-config"
                 | "cycle-layout"
         )
@@ -156,6 +178,8 @@ fn default_bindings() -> Vec<Keybind> {
     add("Super", "j", Action::FocusNext);
     add("Super", "k", Action::FocusPrev);
     add("Super", "t", Action::ToggleFloating);
+    add("Super", "f", Action::ToggleFullscreen);
+    add("Super", "Tab", Action::FocusNext);
     add("Super", "q", Action::Close);
     add("Super", "m", Action::Quit);
     add("Super+Shift", "r", Action::ReloadConfig);
@@ -164,6 +188,10 @@ fn default_bindings() -> Vec<Keybind> {
         add("Super", &key, Action::Workspace(i));
         add("Super+Shift", &key, Action::MoveToWorkspace(i));
     }
+    add("Super", "Left", Action::WorkspacePrev);
+    add("Super", "Right", Action::WorkspaceNext);
+    add("Super+Shift", "h", Action::SwapPrev);
+    add("Super+Shift", "l", Action::SwapNext);
     keys
 }
 
@@ -282,13 +310,27 @@ impl Config {
                 errors.push(format!("bindings[{i}].action: {e}"));
             }
         }
-        for (i, rule) in self.rules.iter().enumerate() {
+        for (i, rule) in self.rules.iter_mut().enumerate() {
             if !(0..=9).contains(&rule.workspace) {
                 errors.push(format!("rules[{i}].workspace: must be 0..=9"));
             }
-            if rule.floating.is_none() && rule.workspace == 0 {
+            if let Some(opacity) = rule.opacity {
+                rule.opacity = Some(if opacity.is_finite() {
+                    opacity.clamp(0.1, 1.0)
+                } else {
+                    1.0
+                });
+            }
+            if rule.floating.is_none()
+                && rule.workspace == 0
+                && rule.fullscreen.is_none()
+                && rule.maximized.is_none()
+                && rule.sticky.is_none()
+                && rule.opacity.is_none()
+                && rule.border_color.is_none()
+            {
                 errors.push(format!(
-                    "rules[{i}]: nothing to apply (need float and/or workspace)"
+                    "rules[{i}]: nothing to apply (need float, workspace, fullscreen, maximized, sticky, opacity or border_color)"
                 ));
             }
         }
@@ -574,7 +616,7 @@ mod tests {
 
     #[test]
     fn validation_accepts_valid_snapshot_and_rules() {
-        let json = r#"{
+        let json = r##"{
             "gaps": 12,
             "mfact": 0.7,
             "nmaster": 2,
@@ -588,9 +630,11 @@ mod tests {
             ],
             "rules": [
                 {"match": {"app_id": "firefox"}, "workspace": 2},
-                {"match": {"xwayland": true}, "floating": true}
+                {"match": {"xwayland": true}, "floating": true},
+                {"match": {"app_id": "mpv", "match_mode": "exact", "ignore_case": true}, "opacity": 0.85, "border_color": "#ff8800"},
+                {"match": {"title": "*Picture*", "match_mode": "glob"}, "floating": true, "sticky": true}
             ]
-        }"#;
+        }"##;
         let cfg: Config = serde_json::from_str(json).unwrap();
         let cfg = cfg.validate().unwrap();
         assert_eq!(cfg.gaps, 12);
@@ -613,12 +657,50 @@ mod tests {
                 argv: vec!["firefox".into()]
             }
         );
-        assert_eq!(cfg.rules.len(), 2);
+        assert_eq!(cfg.rules.len(), 4);
         assert_eq!(cfg.rules[0].matches.app_id, "firefox");
         assert_eq!(cfg.rules[0].floating, None);
         assert_eq!(cfg.rules[0].workspace, 2);
         assert_eq!(cfg.rules[1].matches.xwayland, Some(true));
         assert_eq!(cfg.rules[1].floating, Some(true));
+        assert_eq!(cfg.rules[2].opacity, Some(0.85));
+        assert!(cfg.rules[2].border_color.is_some());
+        assert_eq!(
+            cfg.rules[3].matches.match_mode,
+            crate::rules::MatchMode::Glob
+        );
+        assert_eq!(cfg.rules[3].sticky, Some(true));
+    }
+
+    #[test]
+    fn new_actions_and_rule_clamping() {
+        let cfg: Config = serde_json::from_str(
+            r##"{
+                "bindings": [
+                    {"mods": "Super", "key": "f", "action": "toggle-fullscreen"},
+                    {"mods": "Super", "key": "Tab", "action": "focus-next"},
+                    {"mods": "Super", "key": "g", "action": {"layout": "grid"}},
+                    {"mods": "Super", "key": "s", "action": "swap-next"}
+                ],
+                "rules": [
+                    {"match": {"app_id": "mpv"}, "opacity": 9.0, "fullscreen": true, "sticky": true}
+                ]
+            }"##,
+        )
+        .unwrap();
+        let cfg = cfg.validate().unwrap();
+        assert_eq!(cfg.bindings[0].action, Action::ToggleFullscreen);
+        assert_eq!(cfg.bindings[1].action, Action::FocusNext);
+        assert_eq!(cfg.bindings[2].action, Action::Layout(Layout::Grid));
+        assert_eq!(cfg.bindings[3].action, Action::SwapNext);
+        assert_eq!(cfg.rules[0].opacity, Some(1.0));
+        assert_eq!(cfg.rules[0].fullscreen, Some(true));
+        assert_eq!(cfg.rules[0].sticky, Some(true));
+        assert!(
+            Action::known_builtin_name("toggle-fullscreen")
+                && Action::known_builtin_name("swap-next")
+                && Action::known_builtin_name("layout")
+        );
     }
 
     #[test]
@@ -669,6 +751,7 @@ mod tests {
             matches: RuleMatch::default(),
             floating: Some(true),
             workspace: 0,
+            ..Rule::default()
         };
         assert!(serde_json::to_string(&rule).unwrap().contains("match"));
     }

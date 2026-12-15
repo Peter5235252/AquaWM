@@ -19,6 +19,7 @@ use aquawm_proto::{
 };
 use serde_json::Value;
 use smithay::backend::allocator::Fourcc;
+use smithay::backend::allocator::format::FormatSet;
 use smithay::backend::renderer::element::memory::MemoryRenderBuffer;
 use smithay::backend::renderer::gles::GlesTexture;
 use smithay::desktop::{
@@ -34,25 +35,38 @@ use smithay::reexports::wayland_server::DisplayHandle;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{IsAlive, Logical, Point, SERIAL_COUNTER, Size, Transform};
 use smithay::wayland::compositor::{CompositorState, get_parent, is_sync_subsurface, with_states};
+use smithay::wayland::cursor_shape::CursorShapeManagerState;
+use smithay::wayland::dmabuf::{DmabufGlobal, DmabufState};
+use smithay::wayland::foreign_toplevel_list::{ForeignToplevelHandle, ForeignToplevelListState};
+use smithay::wayland::fractional_scale::FractionalScaleManagerState;
+use smithay::wayland::idle_inhibit::IdleInhibitManagerState;
+use smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitState;
 use smithay::wayland::output::OutputManagerState;
+use smithay::wayland::pointer_constraints::PointerConstraintsState;
+use smithay::wayland::relative_pointer::RelativePointerManagerState;
 use smithay::wayland::seat::WaylandFocus;
 use smithay::wayland::selection::SelectionTarget;
 use smithay::wayland::selection::data_device::DataDeviceState;
 use smithay::wayland::selection::ext_data_control;
 use smithay::wayland::selection::primary_selection::PrimarySelectionState;
 use smithay::wayland::selection::wlr_data_control;
+use smithay::wayland::session_lock::{LockSurface, SessionLockManagerState};
 use smithay::wayland::shell::wlr_layer::{
     KeyboardInteractivity, Layer, LayerSurface as WlrLayerSurface, LayerSurfaceData,
     WlrLayerShellState,
 };
+use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
 use smithay::wayland::shell::xdg::{ToplevelSurface, XdgShellState, XdgToplevelSurfaceData};
 use smithay::wayland::shm::ShmState;
+use smithay::wayland::viewporter::ViewporterState;
+use smithay::wayland::xdg_activation::XdgActivationState;
 use smithay::wayland::xwayland_shell::XWaylandShellState;
 use smithay::xwayland::{X11Surface, X11Wm};
 use std::ffi::OsString;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::{OnceLock, mpsc};
 use std::time::Instant;
 use tracing::{debug, error, info, warn};
 
@@ -119,6 +133,12 @@ pub struct ClosingGhost {
     pub duration_ms: u32,
 }
 
+#[derive(Debug, Clone)]
+pub struct MruCycle {
+    pub order: Vec<u64>,
+    pub index: usize,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SelectionOwner {
     #[default]
@@ -140,11 +160,18 @@ pub struct ViewEntry {
     pub workspace: u8,
     pub floating: bool,
     pub fullscreen: bool,
+    pub maximized: bool,
+    pub sticky: bool,
     /// True for unmanaged override-redirect X11 surfaces (menus, tooltips).
     pub unmanaged: bool,
-    /// Last floating/workspace choice made by a matching rule (for re-evaluation).
+    /// Last rule outcome per field (for re-evaluation when rules/title change).
     pub rule_floating: Option<bool>,
     pub rule_workspace: Option<u8>,
+    pub rule_fullscreen: Option<bool>,
+    pub rule_maximized: Option<bool>,
+    pub rule_sticky: Option<bool>,
+    pub rule_opacity: Option<f32>,
+    pub rule_border_color: Option<Color>,
     pub x: i32,
     pub y: i32,
     pub w: i32,
@@ -161,6 +188,7 @@ pub struct ViewEntry {
     pub border_target: Color,
     pub border_anim: Option<BorderAnim>,
     pub last_frame: Option<LastFrame>,
+    pub foreign_toplevel: Option<ForeignToplevelHandle>,
 }
 
 #[derive(Default)]
@@ -185,6 +213,26 @@ pub struct AquaWM {
     pub loop_signal: LoopSignal,
     pub space: Space<Window>,
     pub compositor_state: CompositorState,
+    pub dmabuf_state: DmabufState,
+    pub dmabuf_global: Option<DmabufGlobal>,
+    pub dmabuf_formats: Option<FormatSet>,
+    pub viewporter_state: ViewporterState,
+    pub fractional_scale_state: FractionalScaleManagerState,
+    pub xdg_activation_state: XdgActivationState,
+    pub idle_inhibit_manager_state: IdleInhibitManagerState,
+    pub idle_inhibitors: Vec<WlSurface>,
+    pub keyboard_shortcuts_inhibit_state: KeyboardShortcutsInhibitState,
+    pub cursor_shape_manager_state: CursorShapeManagerState,
+    pub foreign_toplevel_list_state: ForeignToplevelListState,
+    pub xdg_decoration_state: XdgDecorationState,
+    pub relative_pointer_manager_state: RelativePointerManagerState,
+    pub pointer_constraints_state: PointerConstraintsState,
+    pub session_lock_state: SessionLockManagerState,
+    pub lock_surfaces: Vec<(
+        LockSurface,
+        smithay::reexports::wayland_server::protocol::wl_output::WlOutput,
+    )>,
+    pub locked: bool,
     pub xdg_shell_state: XdgShellState,
     pub shm_state: ShmState,
     pub output_manager_state: OutputManagerState,
@@ -214,9 +262,14 @@ pub struct AquaWM {
     pub compiled_bindings: Vec<CompiledBinding>,
 
     pub active_workspace: u8,
+    pub workspace_layouts: Vec<Layout>,
     pub views: Vec<ViewEntry>,
     pub next_view_id: u64,
     pub focused: Option<u64>,
+    /// Most-recently-focused window ids, newest first.
+    pub focus_history: Vec<u64>,
+    /// Stable snapshot of focus order while Alt-Tab is being held.
+    pub mru_cycle: Option<MruCycle>,
     pub cursor_status: CursorStatus,
     pub closing: Vec<ClosingGhost>,
     /// Set by the hardware backend so state snapshots report VRR accurately.
@@ -253,7 +306,7 @@ pub fn window_meta(window: &Window) -> (String, String, Option<String>, bool) {
     (String::new(), String::new(), None, false)
 }
 
-fn initial_configure_sent(surface: &WlSurface) -> bool {
+pub(crate) fn initial_configure_sent(surface: &WlSurface) -> bool {
     with_states(surface, |states| {
         states
             .data_map
@@ -284,6 +337,24 @@ fn compile_bindings(config: &Config) -> Vec<CompiledBinding> {
     out
 }
 
+/// Reap spawned children on a single background thread so detached apps do
+/// not accumulate as zombies for the lifetime of the compositor.
+fn reap_child(child: Child) {
+    static REAPER: OnceLock<mpsc::Sender<Child>> = OnceLock::new();
+    let tx = REAPER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<Child>();
+        let _ = std::thread::Builder::new()
+            .name("aquawm-reaper".into())
+            .spawn(move || {
+                while let Ok(mut child) = rx.recv() {
+                    let _ = child.wait();
+                }
+            });
+        tx
+    });
+    let _ = tx.send(child);
+}
+
 fn spawn_detached(
     argv: &[String],
     env: &std::collections::BTreeMap<String, String>,
@@ -306,7 +377,20 @@ fn spawn_detached(
         cmd.env_remove("DISPLAY");
     }
     cmd.process_group(0);
-    cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
+    let child = cmd.spawn().map_err(|e| e.to_string())?;
+    reap_child(child);
+    Ok(())
+}
+
+#[derive(Default, Clone, Copy, PartialEq)]
+struct RuleOutcome {
+    floating: Option<bool>,
+    workspace: Option<u8>,
+    fullscreen: Option<bool>,
+    maximized: Option<bool>,
+    sticky: Option<bool>,
+    opacity: Option<f32>,
+    border_color: Option<Color>,
 }
 
 impl AquaWM {
@@ -322,6 +406,18 @@ impl AquaWM {
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let dh = display_handle;
         let compositor_state = CompositorState::new::<Self>(dh);
+        let dmabuf_state = DmabufState::new();
+        let viewporter_state = ViewporterState::new::<Self>(dh);
+        let fractional_scale_state = FractionalScaleManagerState::new::<Self>(dh);
+        let xdg_activation_state = XdgActivationState::new::<Self>(dh);
+        let idle_inhibit_manager_state = IdleInhibitManagerState::new::<Self>(dh);
+        let keyboard_shortcuts_inhibit_state = KeyboardShortcutsInhibitState::new::<Self>(dh);
+        let cursor_shape_manager_state = CursorShapeManagerState::new::<Self>(dh);
+        let foreign_toplevel_list_state = ForeignToplevelListState::new::<Self>(dh);
+        let xdg_decoration_state = XdgDecorationState::new::<Self>(dh);
+        let relative_pointer_manager_state = RelativePointerManagerState::new::<Self>(dh);
+        let pointer_constraints_state = PointerConstraintsState::new::<Self>(dh);
+        let session_lock_state = SessionLockManagerState::new::<Self, _>(dh, |_| true);
         let xdg_shell_state = XdgShellState::new::<Self>(dh);
         let shm_state = ShmState::new::<Self>(dh, vec![]);
         let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(dh);
@@ -330,6 +426,7 @@ impl AquaWM {
         seat.add_keyboard(XkbConfig::default(), 600, 25)
             .map_err(|e| format!("failed to add keyboard: {e:?}"))?;
         seat.add_pointer();
+        seat.add_touch();
         let data_device_state = DataDeviceState::new::<Self>(dh);
         let primary_selection_state = PrimarySelectionState::new::<Self>(dh);
         let wlr_data_control_state = wlr_data_control::DataControlState::new::<Self, _>(
@@ -388,6 +485,7 @@ impl AquaWM {
                 if let channel::Event::Msg(service_event) = event {
                     data.state.on_service_event(service_event);
                     crate::udev::sync_output_mode(data);
+                    data.request_redraw();
                 }
             })
             .ok();
@@ -425,6 +523,23 @@ impl AquaWM {
             loop_signal: event_loop.get_signal(),
             space,
             compositor_state,
+            dmabuf_state,
+            dmabuf_global: None,
+            dmabuf_formats: None,
+            viewporter_state,
+            fractional_scale_state,
+            xdg_activation_state,
+            idle_inhibit_manager_state,
+            idle_inhibitors: Vec::new(),
+            keyboard_shortcuts_inhibit_state,
+            cursor_shape_manager_state,
+            foreign_toplevel_list_state,
+            xdg_decoration_state,
+            relative_pointer_manager_state,
+            pointer_constraints_state,
+            session_lock_state,
+            lock_surfaces: Vec::new(),
+            locked: false,
             xdg_shell_state,
             shm_state,
             output_manager_state,
@@ -452,14 +567,31 @@ impl AquaWM {
             config_service,
             compiled_bindings,
             active_workspace: 0,
+            workspace_layouts: vec![Layout::Master; 9],
             views: Vec::new(),
             next_view_id: 1,
             focused: None,
+            focus_history: Vec::new(),
+            mru_cycle: None,
             cursor_status: CursorStatus::Default,
             closing: Vec::new(),
             vrr_active: false,
             selection_owner: [SelectionOwner::None; 2],
         })
+    }
+
+    /// Advertise the renderer's dmabuf formats through linux-dmabuf-v1.
+    /// Called once by each backend after its renderer exists.
+    pub fn enable_dmabuf(&mut self, formats: FormatSet) {
+        if self.dmabuf_global.is_some() || formats.indexset().is_empty() {
+            return;
+        }
+        let formats_vec: Vec<_> = formats.iter().copied().collect();
+        self.dmabuf_formats = Some(formats);
+        let global = self
+            .dmabuf_state
+            .create_global::<Self>(&self.display_handle, formats_vec);
+        self.dmabuf_global = Some(global);
     }
 
     pub fn start_config_program(&self, env: &[(String, String)]) -> bool {
@@ -485,8 +617,9 @@ impl AquaWM {
             cmd.env_remove("DISPLAY");
         }
         cmd.process_group(0);
-        if let Err(e) = cmd.spawn() {
-            warn!("failed to spawn command '{}': {e}", command);
+        match cmd.spawn() {
+            Ok(child) => reap_child(child),
+            Err(e) => warn!("failed to spawn command '{}': {e}", command),
         }
     }
 
@@ -672,9 +805,10 @@ impl AquaWM {
         }
     }
 
-    /// Animate the newly active workspace in: slide each view a little from
-    /// the right and fade it in.
-    fn start_workspace_switch_animation(&mut self) {
+    /// Animate the newly active workspace in: slide from the direction of
+    /// travel and fade in. The previous workspace's last frames are captured
+    /// as fading ghosts for a cross-fade effect.
+    fn start_workspace_switch_animation(&mut self, prev: u8, new: u8) {
         let enabled = self.config.animations.enabled
             && self.config.animations.workspace_switch
             && self.config.animations.duration_ms > 0;
@@ -683,14 +817,53 @@ impl AquaWM {
         }
         let duration = self.config.animations.duration_ms as u32;
         let now = Instant::now();
+        let count = self.workspaces().max(1);
+        let forward = (new + count - prev) % count;
+        let direction: i32 = if forward <= count / 2 { 1 } else { -1 };
         let active = self.active_workspace;
+        let radius = self.config.decorations.corner_radius.max(0);
+        let inactive_opacity = self.config.effects.inactive_opacity.clamp(0.1, 1.0);
+        let mut ghosts: Vec<ClosingGhost> = Vec::new();
+        for v in &mut self.views {
+            if v.workspace != prev
+                || v.sticky
+                || v.fullscreen
+                || !v.window.alive()
+                || !v.mapped_in_space
+            {
+                continue;
+            }
+            let Some(frame) = v.last_frame.take() else {
+                continue;
+            };
+            let dim = if self.focused == Some(v.id) {
+                1.0
+            } else {
+                inactive_opacity
+            };
+            let from_opacity =
+                (v.opacity * dim * v.rule_opacity.unwrap_or(1.0) * 0.65).clamp(0.0, 1.0);
+            ghosts.push(ClosingGhost {
+                texture: frame.texture,
+                x: frame.x,
+                y: frame.y,
+                w: frame.w,
+                h: frame.h,
+                radius,
+                from_opacity,
+                opacity: from_opacity,
+                start: now,
+                duration_ms: duration,
+            });
+        }
+        self.closing.extend(ghosts);
         let mut updates = Vec::new();
         for idx in 0..self.views.len() {
             if self.views[idx].workspace != active || !self.views[idx].window.alive() {
                 continue;
             }
             let v = &mut self.views[idx];
-            let from_x = v.x as f32 + 48.0;
+            let from_x = v.x as f32 + 48.0 * direction as f32;
             v.render_x = from_x;
             v.render_y = v.y as f32;
             v.anim = Some(MoveAnim {
@@ -793,6 +966,14 @@ impl AquaWM {
         }
     }
 
+    /// True while any per-frame animation still needs ticking.
+    pub fn has_running_animations(&self) -> bool {
+        !self.closing.is_empty()
+            || self.views.iter().any(|v| {
+                v.anim.is_some() || v.fade.is_some() || v.border_anim.is_some() || v.opacity < 0.999
+            })
+    }
+
     /// Recompute every view's target border color, optionally animating the
     /// change from its current color.
     pub fn sync_all_borders(&mut self, animate: bool) {
@@ -805,7 +986,9 @@ impl AquaWM {
         let now = Instant::now();
         let focused = self.focused;
         for view in &mut self.views {
-            let desired = if focused == Some(view.id) {
+            let desired = if let Some(color) = view.rule_border_color {
+                color
+            } else if focused == Some(view.id) {
                 active
             } else {
                 inactive
@@ -835,8 +1018,9 @@ impl AquaWM {
         if !anim.enabled || !anim.window_close || anim.duration_ms <= 0 {
             return;
         }
+        let active = self.active_workspace;
         let view = &mut self.views[idx];
-        if view.workspace != self.active_workspace
+        if (view.workspace != active && !view.sticky)
             || view.fullscreen
             || !view.mapped_in_space
             || view.opacity <= 0.01
@@ -909,12 +1093,24 @@ impl AquaWM {
         }
     }
 
-    /// Tile active-workspace views, position floating views, and sync Space
-    /// membership with workspace visibility.
+    pub fn active_layout(&self) -> Layout {
+        self.workspace_layouts
+            .get(self.active_workspace as usize)
+            .copied()
+            .unwrap_or(self.config.layout)
+    }
+
+    pub fn is_view_on_active(&self, view: &ViewEntry) -> bool {
+        view.workspace == self.active_workspace || view.sticky
+    }
+
+    /// Tile active-workspace views, position floating/maximized views, and sync
+    /// Space membership with workspace visibility.
     pub fn arrange(&mut self) {
         let Some(area) = self.usable_area() else {
             return;
         };
+        let full_output = self.output_rect().unwrap_or(area);
         let active = self.active_workspace;
         self.views.retain(|v| v.window.alive());
         if let Some(focused) = self.focused
@@ -922,37 +1118,43 @@ impl AquaWM {
         {
             self.focused = None;
         }
+        let alive_ids: Vec<u64> = self
+            .views
+            .iter()
+            .filter(|v| v.window.alive())
+            .map(|v| v.id)
+            .collect();
+        self.focus_history.retain(|id| alive_ids.contains(id));
 
-        // Hide views that are not on the active workspace or not alive.
+        // Hide views that are not on the active workspace (sticky views stay).
         let hidden: Vec<usize> = self
             .views
             .iter()
             .enumerate()
-            .filter(|(_, v)| v.workspace != active || !v.window.alive())
+            .filter(|(_, v)| (v.workspace != active && !v.sticky) || !v.window.alive())
             .map(|(i, _)| i)
             .collect();
         for idx in hidden {
             self.unmap_view(idx);
         }
 
-        // Fullscreen view covers the usable area on top.
+        // Fullscreen view covers the whole output on top of bars/layers.
         if let Some(idx) = self
             .views
             .iter()
-            .position(|v| v.workspace == active && v.fullscreen && v.window.alive())
+            .position(|v| (v.workspace == active || v.sticky) && v.fullscreen && v.window.alive())
         {
-            self.set_view_target(idx, area.x, area.y);
-            self.views[idx].w = area.w;
-            self.views[idx].h = area.h;
-            self.configure_view(idx, area.w, area.h);
+            self.set_view_target(idx, full_output.x, full_output.y);
+            self.views[idx].w = full_output.w;
+            self.views[idx].h = full_output.h;
+            self.configure_view(idx, full_output.w, full_output.h);
             self.place_view(idx);
             return;
         }
 
         let gaps = self.config.gaps.max(0);
-        // Layout on a half-gap inset area and inset every tile by the same
-        // half-gap: screen edges then get `gaps`, and the space between
-        // adjacent tiles is also `gaps` (instead of double outer margins).
+        // Layout on a half-gap inset area and inset every tile so the outer
+        // and inner gaps are exactly `gaps` for both even and odd values.
         let half_gap = gaps / 2;
         let work = Rect::new(
             area.x + half_gap,
@@ -966,12 +1168,17 @@ impl AquaWM {
                 .iter()
                 .enumerate()
                 .filter(|(_, v)| {
-                    v.workspace == active && v.window.alive() && !v.floating && !v.fullscreen
+                    v.window.alive()
+                        && self.is_view_on_active(v)
+                        && !v.floating
+                        && !v.fullscreen
+                        && !v.maximized
+                        && !v.unmanaged
                 })
                 .map(|(i, _)| i)
                 .collect();
             let count = tiled.len() as i32;
-            let boxes = match self.config.layout {
+            let boxes = match self.active_layout() {
                 Layout::Dwindle => tiling::dwindle(count, work, self.config.split_ratio),
                 Layout::Grid => tiling::grid(count, work),
                 Layout::Monocle => tiling::monocle(count, work),
@@ -980,14 +1187,11 @@ impl AquaWM {
                 }
             };
             for (idx, b) in tiled.iter().copied().zip(boxes) {
-                let x = b.x + half_gap;
-                let y = b.y + half_gap;
-                let w = (b.w - 2 * half_gap).max(1);
-                let h = (b.h - 2 * half_gap).max(1);
-                self.set_view_target(idx, x, y);
-                self.views[idx].w = w;
-                self.views[idx].h = h;
-                self.configure_view(idx, w, h);
+                let tile = tiling::apply_tile_gaps(b, work, gaps);
+                self.set_view_target(idx, tile.x, tile.y);
+                self.views[idx].w = tile.w;
+                self.views[idx].h = tile.h;
+                self.configure_view(idx, tile.w, tile.h);
                 self.place_view(idx);
             }
         }
@@ -998,7 +1202,11 @@ impl AquaWM {
             .iter()
             .enumerate()
             .filter(|(_, v)| {
-                v.workspace == active && v.window.alive() && v.floating && !v.fullscreen
+                v.window.alive()
+                    && self.is_view_on_active(v)
+                    && v.floating
+                    && !v.fullscreen
+                    && !v.maximized
             })
             .map(|(i, _)| i)
             .collect();
@@ -1016,11 +1224,35 @@ impl AquaWM {
             self.place_view(idx);
         }
 
+        // Maximized views fill the usable area above tiled/floating windows.
+        let maximized: Vec<usize> = self
+            .views
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| {
+                v.window.alive()
+                    && self.is_view_on_active(v)
+                    && v.maximized
+                    && !v.fullscreen
+                    && !v.unmanaged
+            })
+            .map(|(i, _)| i)
+            .collect();
+        for idx in maximized {
+            self.set_view_target(idx, area.x, area.y);
+            self.views[idx].w = area.w;
+            self.views[idx].h = area.h;
+            self.configure_view(idx, area.w, area.h);
+            self.place_view(idx);
+            let window = self.views[idx].window.clone();
+            self.space.raise_element(&window, false);
+        }
+
         // Keep focus valid if the focused view was destroyed/hidden.
         if let Some(focused) = self.focused {
             let still_visible = self
                 .view_index_by_id(focused)
-                .map(|i| self.views[i].workspace == active)
+                .map(|i| self.is_view_on_active(&self.views[i]))
                 .unwrap_or(false);
             if !still_visible {
                 self.focused = None;
@@ -1032,11 +1264,69 @@ impl AquaWM {
         self.views
             .iter()
             .rev()
-            .find(|v| v.workspace == self.active_workspace && v.window.alive() && !v.unmanaged)
+            .find(|v| self.is_view_on_active(v) && v.window.alive() && !v.unmanaged)
             .map(|v| v.id)
     }
 
+    fn record_focus_history(&mut self, id: Option<u64>) {
+        if let Some(id) = id {
+            self.focus_history.retain(|h| *h != id);
+            self.focus_history.insert(0, id);
+            self.focus_history.truncate(64);
+        }
+        let alive_ids: Vec<u64> = self
+            .views
+            .iter()
+            .filter(|v| v.window.alive())
+            .map(|v| v.id)
+            .collect();
+        self.focus_history.retain(|h| alive_ids.contains(h));
+    }
+
+    pub fn end_mru_cycle(&mut self) {
+        if self.mru_cycle.take().is_some() {
+            let focused = self.focused;
+            self.record_focus_history(focused);
+        }
+    }
+
+    fn recent_focus_on_active(&self) -> Option<u64> {
+        self.focus_history
+            .iter()
+            .copied()
+            .find(|id| {
+                self.view_index_by_id(*id)
+                    .map(|idx| {
+                        let v = &self.views[idx];
+                        self.is_view_on_active(v) && v.window.alive() && !v.unmanaged
+                    })
+                    .unwrap_or(false)
+            })
+            .or_else(|| self.top_visible_view())
+    }
+
+    pub fn focus_last(&mut self) {
+        let target = self.focus_history.iter().copied().find(|id| {
+            Some(*id) != self.focused
+                && self
+                    .view_index_by_id(*id)
+                    .map(|idx| {
+                        let v = &self.views[idx];
+                        self.is_view_on_active(v) && v.window.alive() && !v.unmanaged
+                    })
+                    .unwrap_or(false)
+        });
+        if let Some(id) = target {
+            self.focus_view(Some(id));
+        }
+    }
+
     pub fn focus_view(&mut self, id: Option<u64>) {
+        self.mru_cycle = None;
+        self.set_focus_view(id, true);
+    }
+
+    fn set_focus_view(&mut self, id: Option<u64>, record_history: bool) {
         let changed = self.focused != id;
         let serial = SERIAL_COUNTER.next_serial();
         if let Some(prev) = self.focused
@@ -1067,6 +1357,9 @@ impl AquaWM {
         if let Some(keyboard) = self.seat.get_keyboard() {
             keyboard.set_focus(self, focus_surface, serial);
         }
+        if record_history {
+            self.record_focus_history(id);
+        }
         self.sync_all_borders(true);
         if changed {
             self.notify(Event::FocusChanged { id: self.focused });
@@ -1081,25 +1374,92 @@ impl AquaWM {
         let visible: Vec<u64> = self
             .views
             .iter()
-            .filter(|v| v.workspace == self.active_workspace && v.window.alive() && !v.unmanaged)
+            .filter(|v| self.is_view_on_active(v) && v.window.alive() && !v.unmanaged)
             .map(|v| v.id)
             .collect();
         if visible.is_empty() {
+            self.mru_cycle = None;
             self.focus_view(None);
             return;
         }
-        let cur = self
-            .focused
-            .and_then(|id| visible.iter().position(|&v| v == id));
-        let next = match cur {
-            None => 0,
-            Some(idx) => {
-                let n = visible.len() as i32;
-                let next = (idx as i32 + dir).rem_euclid(n);
-                next as usize
+        let mut cycle = if let Some(prev) = self.mru_cycle.take() {
+            let mut order: Vec<u64> = prev
+                .order
+                .into_iter()
+                .filter(|id| visible.contains(id))
+                .collect();
+            for id in &visible {
+                if !order.contains(id) {
+                    order.push(*id);
+                }
             }
+            let index = if order.is_empty() {
+                0
+            } else {
+                prev.index.min(order.len() - 1)
+            };
+            MruCycle { order, index }
+        } else {
+            let mut order: Vec<u64> = Vec::with_capacity(visible.len());
+            if let Some(focused) = self.focused
+                && visible.contains(&focused)
+            {
+                order.push(focused);
+            }
+            let focused = self.focused;
+            for id in &self.focus_history {
+                if Some(*id) != focused && visible.contains(id) && !order.contains(id) {
+                    order.push(*id);
+                }
+            }
+            for id in &visible {
+                if !order.contains(id) {
+                    order.push(*id);
+                }
+            }
+            MruCycle { order, index: 0 }
         };
-        self.focus_view(Some(visible[next]));
+        let len = cycle.order.len();
+        let step: isize = if dir >= 0 { 1 } else { -1 };
+        cycle.index = ((cycle.index as isize + step).rem_euclid(len as isize)) as usize;
+        let target = cycle.order[cycle.index];
+        self.mru_cycle = Some(cycle);
+        if Some(target) != self.focused {
+            self.set_focus_view(Some(target), false);
+        }
+    }
+
+    pub fn swap_tiled(&mut self, dir: i32) {
+        let Some(focused) = self.focused else {
+            return;
+        };
+        let order: Vec<usize> = self
+            .views
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| {
+                v.window.alive()
+                    && self.is_view_on_active(v)
+                    && !v.floating
+                    && !v.fullscreen
+                    && !v.maximized
+                    && !v.unmanaged
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let Some(pos) = order.iter().position(|i| self.views[*i].id == focused) else {
+            return;
+        };
+        let n = order.len() as isize;
+        if n < 2 {
+            return;
+        }
+        let target_pos = ((pos as isize + dir as isize).rem_euclid(n)) as usize;
+        let a = order[pos];
+        let b = order[target_pos];
+        self.views.swap(a, b);
+        self.arrange();
+        self.focus_view(Some(focused));
     }
 
     pub fn switch_workspace(&mut self, ws: u8) -> Result<(), RpcError> {
@@ -1113,11 +1473,13 @@ impl AquaWM {
         if ws == self.active_workspace {
             return Ok(());
         }
+        let prev = self.active_workspace;
         self.active_workspace = ws;
+        self.mru_cycle = None;
         self.focused = None;
         self.arrange();
-        self.start_workspace_switch_animation();
-        let top = self.top_visible_view();
+        self.start_workspace_switch_animation(prev, ws);
+        let top = self.recent_focus_on_active();
         self.focus_view(top);
         self.notify(Event::WorkspaceChanged { workspace: ws });
         Ok(())
@@ -1152,6 +1514,8 @@ impl AquaWM {
                     workspace: v.workspace,
                     floating: v.floating,
                     fullscreen: v.fullscreen,
+                    maximized: v.maximized,
+                    sticky: v.sticky,
                     focused: self.focused == Some(v.id),
                     x: v.x,
                     y: v.y,
@@ -1165,7 +1529,7 @@ impl AquaWM {
             windows,
             active_workspace: self.active_workspace,
             workspaces: self.workspaces(),
-            layout: self.config.layout,
+            layout: self.active_layout(),
             focused_window: self.focused,
             x11_display: self.x11_display,
         }
@@ -1186,6 +1550,8 @@ impl AquaWM {
             workspace: v.workspace,
             floating: v.floating,
             fullscreen: v.fullscreen,
+            maximized: v.maximized,
+            sticky: v.sticky,
             focused: self.focused == Some(v.id),
             x: v.x,
             y: v.y,
@@ -1230,7 +1596,11 @@ impl AquaWM {
 
     pub fn apply_config(&mut self, config: Config, revision: u64) {
         let rules_changed = self.config.rules != config.rules;
+        let layout_changed = self.config.layout != config.layout;
         self.config = config;
+        if layout_changed {
+            self.workspace_layouts = vec![self.config.layout; 9];
+        }
         self.config_revision = revision;
         self.config_fallback = false;
         let count = self.workspaces();
@@ -1289,6 +1659,9 @@ impl AquaWM {
             .find(|b| b.mods == mask && b.sym == sym)
             .map(|b| b.action.clone());
         if let Some(action) = action {
+            if !matches!(action, Action::FocusNext | Action::FocusPrev) {
+                self.mru_cycle = None;
+            }
             if let Err(e) = self.run_action(action) {
                 warn!("action failed: {}", e.message);
             }
@@ -1336,6 +1709,10 @@ impl AquaWM {
                 self.focus_cycle(-1);
                 Ok(())
             }
+            Action::FocusLast => {
+                self.focus_last();
+                Ok(())
+            }
             Action::ToggleFloating => {
                 if let Some(idx) = self.focused_view_index() {
                     self.views[idx].floating = !self.views[idx].floating;
@@ -1345,14 +1722,81 @@ impl AquaWM {
                 }
                 Ok(())
             }
+            Action::ToggleFullscreen => {
+                if let Some(idx) = self.focused_view_index() {
+                    let id = self.views[idx].id;
+                    let new = !self.views[idx].fullscreen;
+                    self.set_view_fullscreen_by_id(id, new);
+                }
+                Ok(())
+            }
+            Action::ToggleMaximized => {
+                if let Some(idx) = self.focused_view_index() {
+                    self.views[idx].maximized = !self.views[idx].maximized;
+                    let id = self.views[idx].id;
+                    self.arrange();
+                    self.focus_view(Some(id));
+                }
+                Ok(())
+            }
+            Action::ToggleSticky => {
+                if let Some(idx) = self.focused_view_index() {
+                    self.views[idx].sticky = !self.views[idx].sticky;
+                    let id = self.views[idx].id;
+                    self.arrange();
+                    self.focus_view(Some(id));
+                }
+                Ok(())
+            }
             Action::CycleLayout => {
-                self.config.layout = self.config.layout.next();
+                let next = self.active_layout().next();
+                let ws = self.active_workspace as usize;
+                if let Some(slot) = self.workspace_layouts.get_mut(ws) {
+                    *slot = next;
+                }
                 self.arrange();
                 self.focus_view(self.focused);
-                self.notify(Event::LayoutChanged {
-                    layout: self.config.layout,
-                });
+                self.notify(Event::LayoutChanged { layout: next });
                 Ok(())
+            }
+            Action::Layout(layout) => {
+                let ws = self.active_workspace as usize;
+                if let Some(slot) = self.workspace_layouts.get_mut(ws) {
+                    *slot = layout;
+                }
+                self.arrange();
+                self.focus_view(self.focused);
+                self.notify(Event::LayoutChanged { layout });
+                Ok(())
+            }
+            Action::GrowMaster => {
+                self.config.mfact = (self.config.mfact + 0.05).clamp(0.05, 0.95);
+                self.arrange();
+                self.focus_view(self.focused);
+                Ok(())
+            }
+            Action::ShrinkMaster => {
+                self.config.mfact = (self.config.mfact - 0.05).clamp(0.05, 0.95);
+                self.arrange();
+                self.focus_view(self.focused);
+                Ok(())
+            }
+            Action::SwapNext => {
+                self.swap_tiled(1);
+                Ok(())
+            }
+            Action::SwapPrev => {
+                self.swap_tiled(-1);
+                Ok(())
+            }
+            Action::WorkspaceNext => {
+                let next = (self.active_workspace + 1) % self.workspaces();
+                self.switch_workspace(next)
+            }
+            Action::WorkspacePrev => {
+                let count = self.workspaces();
+                let prev = (self.active_workspace + count - 1) % count;
+                self.switch_workspace(prev)
             }
             Action::Workspace(n) => {
                 let ws = n.saturating_sub(1);
@@ -1371,7 +1815,7 @@ impl AquaWM {
                     self.views[idx].workspace = ws;
                     self.focused = None;
                     self.arrange();
-                    let top = self.top_visible_view();
+                    let top = self.recent_focus_on_active();
                     self.focus_view(top);
                 }
                 Ok(())
@@ -1445,15 +1889,31 @@ impl AquaWM {
         let id = self.next_view_id;
         self.next_view_id += 1;
         let inactive_border = self.config.decorations.inactive_border;
+        let foreign_toplevel = if unmanaged {
+            None
+        } else {
+            let (app_id, title, _, _) = window_meta(&window);
+            Some(
+                self.foreign_toplevel_list_state
+                    .new_toplevel::<Self>(title, app_id),
+            )
+        };
         self.views.push(ViewEntry {
             id,
             window,
             workspace: self.active_workspace,
             floating,
             fullscreen: false,
+            maximized: false,
+            sticky: false,
             unmanaged,
             rule_floating: None,
             rule_workspace: None,
+            rule_fullscreen: None,
+            rule_maximized: None,
+            rule_sticky: None,
+            rule_opacity: None,
+            rule_border_color: None,
             x: geometry.loc.x,
             y: geometry.loc.y,
             w: geometry.size.w.max(1),
@@ -1470,12 +1930,13 @@ impl AquaWM {
             border_target: inactive_border,
             border_anim: None,
             last_frame: None,
+            foreign_toplevel,
         });
         let idx = self.views.len() - 1;
         self.start_open_fade(idx);
         self.apply_rules_to_view(idx);
         self.arrange();
-        let on_active = self.views[idx].workspace == self.active_workspace;
+        let on_active = self.is_view_on_active(&self.views[idx]);
         if focus && !unmanaged {
             if on_active {
                 self.focus_view(Some(id));
@@ -1501,14 +1962,19 @@ impl AquaWM {
         self.unmap_view(idx);
         let window = self.views[idx].window.clone();
         self.space.unmap_elem(&window);
+        if let Some(handle) = self.views[idx].foreign_toplevel.take() {
+            self.foreign_toplevel_list_state.remove_toplevel(&handle);
+        }
         self.views.remove(idx);
+        self.focus_history.retain(|h| *h != id);
+        self.mru_cycle = None;
         if self.focused == Some(id) {
             self.focused = None;
             self.focus_view(None);
         }
         self.arrange();
         if self.focused.is_none() {
-            let top = self.top_visible_view();
+            let top = self.recent_focus_on_active();
             self.focus_view(top);
         }
         self.notify(Event::WindowClosed { id });
@@ -1636,15 +2102,29 @@ impl AquaWM {
         let id = self.next_view_id;
         self.next_view_id += 1;
         let inactive_border = self.config.decorations.inactive_border;
+        let foreign_toplevel = {
+            let (app_id, title, _, _) = window_meta(&window);
+            Some(
+                self.foreign_toplevel_list_state
+                    .new_toplevel::<Self>(title, app_id),
+            )
+        };
         self.views.push(ViewEntry {
             id,
             window,
             workspace: self.active_workspace,
             floating: false,
             fullscreen: false,
+            maximized: false,
+            sticky: false,
             unmanaged: false,
             rule_floating: None,
             rule_workspace: None,
+            rule_fullscreen: None,
+            rule_maximized: None,
+            rule_sticky: None,
+            rule_opacity: None,
+            rule_border_color: None,
             x: 0,
             y: 0,
             w: 0,
@@ -1661,6 +2141,7 @@ impl AquaWM {
             border_target: inactive_border,
             border_anim: None,
             last_frame: None,
+            foreign_toplevel,
         });
         let idx = self.views.len() - 1;
         self.start_open_fade(idx);
@@ -1674,26 +2155,82 @@ impl AquaWM {
         id
     }
 
-    fn compute_rules(
-        &self,
-        app_id: &str,
-        title: &str,
-        xwayland: bool,
-    ) -> (Option<bool>, Option<u8>) {
-        let mut floating = None;
-        let mut workspace = None;
+    fn compute_rules(&self, app_id: &str, title: &str, xwayland: bool) -> RuleOutcome {
+        let mut out = RuleOutcome::default();
         for rule in &self.config.rules {
             if !rule_matches(rule, app_id, title, xwayland) {
                 continue;
             }
             if let Some(f) = rule.floating {
-                floating = Some(f);
+                out.floating = Some(f);
             }
             if rule.workspace >= 1 && rule.workspace <= self.config.workspaces {
-                workspace = Some((rule.workspace - 1) as u8);
+                out.workspace = Some((rule.workspace - 1) as u8);
+            }
+            if let Some(f) = rule.fullscreen {
+                out.fullscreen = Some(f);
+            }
+            if let Some(m) = rule.maximized {
+                out.maximized = Some(m);
+            }
+            if let Some(s) = rule.sticky {
+                out.sticky = Some(s);
+            }
+            if let Some(o) = rule.opacity {
+                out.opacity = Some(o);
+            }
+            if let Some(c) = rule.border_color {
+                out.border_color = Some(c);
             }
         }
-        (floating, workspace)
+        out
+    }
+
+    fn stored_rule_outcome(&self, idx: usize) -> RuleOutcome {
+        let v = &self.views[idx];
+        RuleOutcome {
+            floating: v.rule_floating,
+            workspace: v.rule_workspace,
+            fullscreen: v.rule_fullscreen,
+            maximized: v.rule_maximized,
+            sticky: v.rule_sticky,
+            opacity: v.rule_opacity,
+            border_color: v.rule_border_color,
+        }
+    }
+
+    fn store_rule_outcome(&mut self, idx: usize, out: RuleOutcome) {
+        let v = &mut self.views[idx];
+        v.rule_floating = out.floating;
+        v.rule_workspace = out.workspace;
+        v.rule_fullscreen = out.fullscreen;
+        v.rule_maximized = out.maximized;
+        v.rule_sticky = out.sticky;
+        v.rule_opacity = out.opacity;
+        v.rule_border_color = out.border_color;
+    }
+
+    fn sync_xdg_states(&mut self, idx: usize) {
+        use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State;
+        let fullscreen = self.views[idx].fullscreen;
+        let maximized = self.views[idx].maximized;
+        if let Some(toplevel) = self.view_toplevel(idx) {
+            toplevel.with_pending_state(|state| {
+                if fullscreen {
+                    state.states.set(State::Fullscreen);
+                } else {
+                    state.states.unset(State::Fullscreen);
+                }
+                if maximized {
+                    state.states.set(State::Maximized);
+                } else {
+                    state.states.unset(State::Maximized);
+                }
+            });
+            if initial_configure_sent(toplevel.wl_surface()) {
+                toplevel.send_pending_configure();
+            }
+        }
     }
 
     fn apply_rules_to_view(&mut self, idx: usize) {
@@ -1702,14 +2239,27 @@ impl AquaWM {
             return;
         }
         let (app_id, title, _class, xwayland) = window_meta(&self.views[idx].window);
-        let (floating, workspace) = self.compute_rules(&app_id, &title, xwayland);
-        self.views[idx].rule_floating = floating;
-        self.views[idx].rule_workspace = workspace;
-        if let Some(f) = floating {
+        let out = self.compute_rules(&app_id, &title, xwayland);
+        self.store_rule_outcome(idx, out);
+        if let Some(f) = out.floating {
             self.views[idx].floating = f;
         }
-        if let Some(ws) = workspace {
+        if let Some(ws) = out.workspace {
             self.views[idx].workspace = ws;
+        }
+        if let Some(f) = out.fullscreen {
+            self.views[idx].fullscreen = f;
+        }
+        if let Some(m) = out.maximized {
+            self.views[idx].maximized = m;
+        }
+        if let Some(s) = out.sticky {
+            self.views[idx].sticky = s;
+        }
+        self.sync_xdg_states(idx);
+        if let Some(x11) = self.views[idx].window.x11_surface().cloned() {
+            let _ = x11.set_fullscreen(self.views[idx].fullscreen);
+            let _ = x11.set_maximized(self.views[idx].maximized);
         }
         self.views[idx].rules_applied = true;
     }
@@ -1721,33 +2271,46 @@ impl AquaWM {
             return;
         }
         let (app_id, title, _class, xwayland) = window_meta(&self.views[idx].window);
-        let (floating, workspace) = self.compute_rules(&app_id, &title, xwayland);
-        let old_floating = self.views[idx].rule_floating;
-        let old_workspace = self.views[idx].rule_workspace;
-        if old_floating == floating && old_workspace == workspace {
+        let new = self.compute_rules(&app_id, &title, xwayland);
+        let old = self.stored_rule_outcome(idx);
+        if old == new {
             return;
         }
-        if old_floating != floating {
-            if let Some(f) = floating {
-                self.views[idx].floating = f;
-            } else if old_floating.is_some() {
-                self.views[idx].floating = false;
-            }
+        if old.floating != new.floating {
+            self.views[idx].floating = new.floating.unwrap_or(false);
         }
-        if old_workspace != workspace
-            && let Some(ws) = workspace
+        if old.workspace != new.workspace
+            && let Some(ws) = new.workspace
             && ws < self.workspaces()
         {
             self.views[idx].workspace = ws;
         }
-        self.views[idx].rule_floating = floating;
-        self.views[idx].rule_workspace = workspace;
+        if old.fullscreen != new.fullscreen {
+            self.views[idx].fullscreen = new.fullscreen.unwrap_or(false);
+            if let Some(x11) = self.views[idx].window.x11_surface().cloned() {
+                let _ = x11.set_fullscreen(self.views[idx].fullscreen);
+            }
+        }
+        if old.maximized != new.maximized {
+            self.views[idx].maximized = new.maximized.unwrap_or(false);
+            if let Some(x11) = self.views[idx].window.x11_surface().cloned() {
+                let _ = x11.set_maximized(self.views[idx].maximized);
+            }
+        }
+        if old.sticky != new.sticky {
+            self.views[idx].sticky = new.sticky.unwrap_or(false);
+        }
+        if old.opacity != new.opacity || old.border_color != new.border_color {
+            self.sync_all_borders(true);
+        }
+        self.store_rule_outcome(idx, new);
+        self.sync_xdg_states(idx);
         let id = self.views[idx].id;
-        let moved_away = self.views[idx].workspace != self.active_workspace;
+        let moved_away = !self.is_view_on_active(&self.views[idx]);
         self.arrange();
         if moved_away && self.focused == Some(id) {
             self.focused = None;
-            let top = self.top_visible_view();
+            let top = self.recent_focus_on_active();
             self.focus_view(top);
         }
     }
@@ -1769,13 +2332,13 @@ impl AquaWM {
             if !self.views[idx].rules_applied {
                 self.apply_rules_to_view(idx);
                 self.arrange();
-                if self.views[idx].workspace == self.active_workspace {
+                if self.is_view_on_active(&self.views[idx]) {
                     let id = self.views[idx].id;
                     self.focus_view(Some(id));
                 } else {
                     self.focused = None;
                     self.arrange();
-                    let top = self.top_visible_view();
+                    let top = self.recent_focus_on_active();
                     self.focus_view(top);
                 }
                 if let Some(new_idx) = self.view_index_by_surface(&root) {
@@ -1822,14 +2385,19 @@ impl AquaWM {
         self.unmap_view(idx);
         let window = self.views[idx].window.clone();
         self.space.unmap_elem(&window);
+        if let Some(handle) = self.views[idx].foreign_toplevel.take() {
+            self.foreign_toplevel_list_state.remove_toplevel(&handle);
+        }
         self.views.remove(idx);
+        self.focus_history.retain(|h| *h != id);
+        self.mru_cycle = None;
         if self.focused == Some(id) {
             self.focused = None;
             self.focus_view(None);
         }
         self.arrange();
         if self.focused.is_none() {
-            let top = self.top_visible_view();
+            let top = self.recent_focus_on_active();
             self.focus_view(top);
         }
         self.notify(Event::WindowClosed { id });
@@ -2077,31 +2645,50 @@ impl AquaWM {
         }
     }
 
-    pub fn set_fullscreen(&mut self, surface: &ToplevelSurface, fullscreen: bool) {
-        let Some(idx) = self.view_index_by_surface(surface.wl_surface()) else {
+    pub fn set_view_fullscreen_by_id(&mut self, id: u64, fullscreen: bool) {
+        let Some(idx) = self.view_index_by_id(id) else {
             return;
         };
         self.views[idx].fullscreen = fullscreen;
-        let id = self.views[idx].id;
-        let toplevel = self.view_toplevel(idx);
-        if let Some(toplevel) = toplevel {
-            toplevel.with_pending_state(|state| {
-                if fullscreen {
-                    state.states.set(
-                        smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State::Fullscreen,
-                    );
-                } else {
-                    state.states.unset(
-                        smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::State::Fullscreen,
-                    );
-                }
-            });
-            if initial_configure_sent(toplevel.wl_surface()) {
-                toplevel.send_pending_configure();
+        self.sync_xdg_states(idx);
+        if let Some(x11) = self.views[idx].window.x11_surface().cloned() {
+            if let Err(e) = x11.set_fullscreen(fullscreen) {
+                debug!("x11 fullscreen failed: {e}");
             }
         }
         self.arrange();
         self.focus_view(Some(id));
+    }
+
+    pub fn set_view_maximized_by_id(&mut self, id: u64, maximized: bool) {
+        let Some(idx) = self.view_index_by_id(id) else {
+            return;
+        };
+        self.views[idx].maximized = maximized;
+        self.sync_xdg_states(idx);
+        if let Some(x11) = self.views[idx].window.x11_surface().cloned() {
+            if let Err(e) = x11.set_maximized(maximized) {
+                debug!("x11 maximize failed: {e}");
+            }
+        }
+        self.arrange();
+        self.focus_view(Some(id));
+    }
+
+    pub fn set_fullscreen(&mut self, surface: &ToplevelSurface, fullscreen: bool) {
+        let Some(idx) = self.view_index_by_surface(surface.wl_surface()) else {
+            return;
+        };
+        let id = self.views[idx].id;
+        self.set_view_fullscreen_by_id(id, fullscreen);
+    }
+
+    pub fn set_maximized(&mut self, surface: &ToplevelSurface, maximized: bool) {
+        let Some(idx) = self.view_index_by_surface(surface.wl_surface()) else {
+            return;
+        };
+        let id = self.views[idx].id;
+        self.set_view_maximized_by_id(id, maximized);
     }
 
     pub fn notify_title_changed(&mut self, surface: &ToplevelSurface) {
@@ -2109,7 +2696,12 @@ impl AquaWM {
             return;
         };
         let id = self.views[idx].id;
-        let (_, title) = toplevel_meta(surface);
+        let (app_id, title) = toplevel_meta(surface);
+        if let Some(handle) = &self.views[idx].foreign_toplevel {
+            handle.send_title(&title);
+            handle.send_app_id(&app_id);
+            handle.send_done();
+        }
         self.reevaluate_rules_for_view(idx);
         self.notify(Event::WindowTitleChanged { id, title });
     }
@@ -2121,6 +2713,12 @@ impl AquaWM {
         };
         let id = self.views[idx].id;
         let title = surface.title();
+        let class = surface.class();
+        if let Some(handle) = &self.views[idx].foreign_toplevel {
+            handle.send_title(&title);
+            handle.send_app_id(&class);
+            handle.send_done();
+        }
         self.reevaluate_rules_for_view(idx);
         if title_changed {
             self.notify(Event::WindowTitleChanged { id, title });
@@ -2259,6 +2857,10 @@ impl AquaWM {
                 self.handle_window_command(client, id, req.params, |state, idx| {
                     if let Some(t) = state.view_toplevel(idx) {
                         t.send_close();
+                    } else if let Some(x11) = state.views[idx].window.x11_surface().cloned() {
+                        if let Err(e) = x11.close() {
+                            debug!("x11 close failed: {e}");
+                        }
                     }
                 })
             }

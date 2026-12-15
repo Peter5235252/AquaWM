@@ -107,6 +107,35 @@ pub fn master_stack(count: i32, area: Rect, nmaster: i32, mfact: f32) -> Vec<Rec
     out
 }
 
+/// Insets a layout box inside `work` so the outer and inner gaps both equal
+/// `gaps` exactly, including odd gap values (which cannot be split evenly
+/// into two equal half-gaps).
+pub fn apply_tile_gaps(box_rect: Rect, work: Rect, gaps: i32) -> Rect {
+    let gaps = gaps.max(0);
+    let half = gaps / 2;
+    let extra = gaps % 2;
+    let left = half + extra;
+    let top = half + extra;
+    let right = half
+        + if box_rect.x + box_rect.w >= work.x + work.w {
+            extra
+        } else {
+            0
+        };
+    let bottom = half
+        + if box_rect.y + box_rect.h >= work.y + work.h {
+            extra
+        } else {
+            0
+        };
+    Rect::new(
+        box_rect.x + left,
+        box_rect.y + top,
+        (box_rect.w - left - right).max(1),
+        (box_rect.h - top - bottom).max(1),
+    )
+}
+
 /// Clamp the dwindle split fraction to `0.10 ..= 0.90`.
 pub fn clamp_ratio(ratio: f32) -> f32 {
     ratio.clamp(0.1, 0.9)
@@ -325,6 +354,47 @@ mod tests {
         assert_eq!(v.len(), 3);
         for b in v {
             assert_eq!(b, area);
+        }
+    }
+
+    #[test]
+    fn tile_gaps_exact_for_odd_and_even_values() {
+        let area = Rect::new(0, 0, 1000, 800);
+        for gaps in [4, 5, 7] {
+            let half = gaps / 2;
+            let work = Rect::new(
+                area.x + half,
+                area.y + half,
+                area.w - 2 * half,
+                area.h - 2 * half,
+            );
+            let boxes = master_stack(2, work, 1, 0.5);
+            let tiles: Vec<Rect> = boxes
+                .iter()
+                .map(|b| apply_tile_gaps(*b, work, gaps))
+                .collect();
+            assert_eq!(tiles[0].x, area.x + gaps);
+            assert_eq!(tiles[0].y, area.y + gaps);
+            assert_eq!(tiles[0].y + tiles[0].h, area.y + area.h - gaps);
+            assert_eq!(tiles[1].x + tiles[1].w, area.x + area.w - gaps);
+            assert_eq!(tiles[1].x - (tiles[0].x + tiles[0].w), gaps);
+            // Vertical stack gaps too.
+            let stack = master_stack(3, work, 3, 0.5);
+            let stacked: Vec<Rect> = stack
+                .iter()
+                .map(|b| apply_tile_gaps(*b, work, gaps))
+                .collect();
+            assert_eq!(stacked[1].y - (stacked[0].y + stacked[0].h), gaps);
+            assert_eq!(stacked[2].y - (stacked[1].y + stacked[1].h), gaps);
+            let w2 = Rect::new(half, half, 500 - 2 * half, 400 - 2 * half);
+            let stack_only = master_stack(2, w2, 2, 0.5);
+            let sv: Vec<Rect> = stack_only
+                .iter()
+                .map(|b| apply_tile_gaps(*b, w2, gaps))
+                .collect();
+            assert_eq!(sv[1].y - (sv[0].y + sv[0].h), gaps);
+            assert_eq!(sv[0].y, gaps);
+            assert_eq!(sv[1].y + sv[1].h, 400 - gaps);
         }
     }
 

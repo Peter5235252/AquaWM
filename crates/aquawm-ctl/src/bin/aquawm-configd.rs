@@ -155,8 +155,19 @@ fn run_action(
         }
         Action::MoveToWorkspace(_)
         | Action::ToggleFloating
+        | Action::ToggleFullscreen
+        | Action::ToggleMaximized
+        | Action::ToggleSticky
         | Action::FocusNext
         | Action::FocusPrev
+        | Action::FocusLast
+        | Action::Layout(_)
+        | Action::GrowMaster
+        | Action::ShrinkMaster
+        | Action::SwapNext
+        | Action::SwapPrev
+        | Action::WorkspaceNext
+        | Action::WorkspacePrev
         | Action::Close => Ok(ActionResult::Continue),
         Action::ReloadConfig => {
             let _ = handle.request_reload(ReloadSource::Manual);

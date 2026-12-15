@@ -2,9 +2,83 @@
 //!
 //! A rule matches when every present match field matches (absent fields are
 //! wildcards); all matching rules apply in snapshot order, later ones win.
-//! Matching is substring-based and case-sensitive.
+//! Substring matching is the default; exact and glob modes plus optional
+//! case-insensitivity are available per matcher.
 
+use crate::effects::Color;
 use serde::{Deserialize, Serialize};
+
+/// How `app_id` / `title` patterns are matched.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MatchMode {
+    #[default]
+    Substring,
+    Exact,
+    Glob,
+}
+
+impl MatchMode {
+    pub fn matches(self, haystack: &str, pattern: &str, ignore_case: bool) -> bool {
+        if pattern.is_empty() {
+            return true;
+        }
+        match self {
+            MatchMode::Substring => {
+                if ignore_case {
+                    haystack.to_lowercase().contains(&pattern.to_lowercase())
+                } else {
+                    haystack.contains(pattern)
+                }
+            }
+            MatchMode::Exact => {
+                if ignore_case {
+                    haystack.to_lowercase() == pattern.to_lowercase()
+                } else {
+                    haystack == pattern
+                }
+            }
+            MatchMode::Glob => {
+                if ignore_case {
+                    let h: Vec<char> = haystack.chars().flat_map(|c| c.to_lowercase()).collect();
+                    let p: Vec<char> = pattern.chars().flat_map(|c| c.to_lowercase()).collect();
+                    glob_match(&p, &h)
+                } else {
+                    let h: Vec<char> = haystack.chars().collect();
+                    let p: Vec<char> = pattern.chars().collect();
+                    glob_match(&p, &h)
+                }
+            }
+        }
+    }
+}
+
+/// Iterative `*`/`?` glob matcher (linear-ish with star backtracking).
+fn glob_match(pattern: &[char], text: &[char]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star: Option<usize> = None;
+    let mut star_text = 0usize;
+    while ti < text.len() {
+        if pi < pattern.len() && (pattern[pi] == '?' || pattern[pi] == text[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pattern.len() && pattern[pi] == '*' {
+            star = Some(pi);
+            star_text = ti;
+            pi += 1;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            star_text += 1;
+            ti = star_text;
+        } else {
+            return false;
+        }
+    }
+    while pi < pattern.len() && pattern[pi] == '*' {
+        pi += 1;
+    }
+    pi == pattern.len()
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -15,9 +89,13 @@ pub struct RuleMatch {
     pub title: String,
     /// `None` = either protocol.
     pub xwayland: Option<bool>,
+    /// Match `app_id`/`title` case-insensitively.
+    pub ignore_case: bool,
+    /// Substring (default), exact, or `*`/`?` glob.
+    pub match_mode: MatchMode,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Rule {
     #[serde(rename = "match")]
@@ -26,14 +104,22 @@ pub struct Rule {
     pub floating: Option<bool>,
     /// 0 = leave alone, otherwise 1-based workspace number.
     pub workspace: i32,
+    pub fullscreen: Option<bool>,
+    pub maximized: Option<bool>,
+    /// Keep visible on every workspace.
+    pub sticky: Option<bool>,
+    /// Per-window opacity multiplier (clamped 0.1..=1.0).
+    pub opacity: Option<f32>,
+    /// Override focus border color for this window.
+    pub border_color: Option<Color>,
 }
 
 pub fn rule_matches(rule: &Rule, app_id: &str, title: &str, is_xwayland: bool) -> bool {
     let m = &rule.matches;
-    if !m.app_id.is_empty() && !app_id.contains(&m.app_id) {
+    if !m.match_mode.matches(app_id, &m.app_id, m.ignore_case) {
         return false;
     }
-    if !m.title.is_empty() && !title.contains(&m.title) {
+    if !m.match_mode.matches(title, &m.title, m.ignore_case) {
         return false;
     }
     if let Some(expected) = m.xwayland
@@ -60,9 +146,11 @@ mod tests {
                 app_id: app_id.into(),
                 title: title.into(),
                 xwayland,
+                ..RuleMatch::default()
             },
             floating,
             workspace,
+            ..Rule::default()
         }
     }
 
@@ -126,11 +214,40 @@ mod tests {
     }
 
     #[test]
+    fn match_modes_and_case_insensitivity() {
+        let mut r = make("FireFox", "", None, Some(true), 0);
+        r.matches.ignore_case = true;
+        assert!(rule_matches(&r, "firefox", "", false));
+
+        let mut r = make("firefox", "", None, Some(true), 0);
+        r.matches.match_mode = MatchMode::Exact;
+        assert!(rule_matches(&r, "firefox", "", false));
+        assert!(!rule_matches(&r, "firefox-esr", "", false));
+
+        let mut r = make("fire*", "", None, Some(true), 0);
+        r.matches.match_mode = MatchMode::Glob;
+        assert!(rule_matches(&r, "firefox", "", false));
+        assert!(!rule_matches(&r, "thunderbird", "", false));
+        let r = make("org.*.App", "", None, Some(true), 0);
+        let mut r = r;
+        r.matches.match_mode = MatchMode::Glob;
+        assert!(rule_matches(&r, "org.mozilla.App", "", false));
+        let mut r = make("a?c", "", None, Some(true), 0);
+        r.matches.match_mode = MatchMode::Exact;
+        r.matches.match_mode = MatchMode::Glob;
+        assert!(rule_matches(&r, "abc", "", false));
+        assert!(!rule_matches(&r, "ac", "", false));
+    }
+
+    #[test]
     fn defaults() {
         let r = Rule::default();
         assert!(r.matches.app_id.is_empty() && r.matches.title.is_empty());
         assert!(r.matches.xwayland.is_none());
+        assert!(!r.matches.ignore_case);
+        assert_eq!(r.matches.match_mode, MatchMode::Substring);
         assert!(r.floating.is_none());
         assert_eq!(r.workspace, 0);
+        assert!(r.opacity.is_none() && r.border_color.is_none());
     }
 }

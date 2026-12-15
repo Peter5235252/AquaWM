@@ -3,15 +3,45 @@
 use crate::state::AquaWM;
 use smithay::backend::input::{
     AbsolutePositionEvent, Axis, AxisSource, ButtonState, Event, InputBackend, InputEvent,
-    KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent,
+    KeyState, KeyboardKeyEvent, PointerAxisEvent, PointerButtonEvent, PointerMotionEvent,
+    TouchEvent,
 };
 use smithay::input::keyboard::FilterResult;
-use smithay::input::pointer::{AxisFrame, ButtonEvent, MotionEvent};
+use smithay::input::pointer::{AxisFrame, ButtonEvent, MotionEvent, RelativeMotionEvent};
+use smithay::input::touch::{DownEvent, MotionEvent as TouchMotionEvent, UpEvent};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::SERIAL_COUNTER;
+use smithay::wayland::keyboard_shortcuts_inhibit::KeyboardShortcutsInhibitorSeat;
+use smithay::wayland::pointer_constraints::{PointerConstraint, with_pointer_constraint};
+use smithay::wayland::seat::WaylandFocus;
 
 impl AquaWM {
+    /// True when the currently focused surface holds an active locked-pointer
+    /// constraint. Inactive constraints are activated on first motion.
+    fn pointer_locked(&self) -> bool {
+        let Some(pointer) = self.seat.get_pointer() else {
+            return false;
+        };
+        let Some(focus) = pointer.current_focus() else {
+            return false;
+        };
+        with_pointer_constraint::<Self, _, _>(&focus, &pointer, |constraint| {
+            let Some(constraint) = constraint else {
+                return false;
+            };
+            if !constraint.is_active() {
+                constraint.activate();
+            }
+            matches!(&*constraint, PointerConstraint::Locked(_))
+        })
+    }
+
     pub fn process_input_event<I: InputBackend>(&mut self, event: InputEvent<I>) {
+        // While the session is locked, all input belongs to the lock client's
+        // own UI and desktop surfaces must not react.
+        if self.locked {
+            return;
+        }
         match event {
             InputEvent::Keyboard { event, .. } => {
                 let serial = SERIAL_COUNTER.next_serial();
@@ -27,15 +57,24 @@ impl AquaWM {
                     serial,
                     time,
                     |data, mods, sym| {
-                        if pressed && data.handle_keybinding(mods, sym.modified_sym()) {
+                        if pressed
+                            && !data.seat.keyboard_shortcuts_inhibited()
+                            && data.handle_keybinding(mods, sym.modified_sym())
+                        {
                             FilterResult::Intercept(())
                         } else {
+                            if !pressed {
+                                data.end_mru_cycle();
+                            }
                             FilterResult::Forward
                         }
                     },
                 );
             }
             InputEvent::PointerMotionAbsolute { event, .. } => {
+                if self.pointer_locked() {
+                    return;
+                }
                 let Some(output_geo) = self.space.output_geometry(&self.output) else {
                     return;
                 };
@@ -163,7 +202,132 @@ impl AquaWM {
                 pointer.axis(self, frame);
                 pointer.frame(self);
             }
-            InputEvent::PointerMotion { .. } => {}
+            InputEvent::PointerMotion { event, .. } => {
+                let delta = event.delta();
+                let Some(output_geo) = self.output_rect() else {
+                    return;
+                };
+                // Clamp the pointer to the output so relative devices cannot
+                // wander off-screen where no surface can be focused.
+                let nx = (self.pointer_location.x + delta.x).clamp(
+                    output_geo.x as f64,
+                    (output_geo.x + output_geo.w - 1).max(output_geo.x) as f64,
+                );
+                let ny = (self.pointer_location.y + delta.y).clamp(
+                    output_geo.y as f64,
+                    (output_geo.y + output_geo.h - 1).max(output_geo.y) as f64,
+                );
+                let pos: smithay::utils::Point<f64, smithay::utils::Logical> = (nx, ny).into();
+                self.pointer_location = pos;
+                let serial = SERIAL_COUNTER.next_serial();
+                let under = self.surface_under(pos);
+                let Some(pointer) = self.seat.get_pointer() else {
+                    return;
+                };
+                let time = event.time_msec();
+                pointer.motion(
+                    self,
+                    under.clone(),
+                    &MotionEvent {
+                        location: pos,
+                        serial,
+                        time,
+                    },
+                );
+                let rel = RelativeMotionEvent {
+                    delta,
+                    delta_unaccel: event.delta_unaccel(),
+                    utime: (time as u64) * 1000,
+                };
+                pointer.relative_motion(self, under, &rel);
+                pointer.frame(self);
+            }
+            InputEvent::TouchDown { event } => {
+                let Some(output_geo) = self.space.output_geometry(&self.output) else {
+                    return;
+                };
+                let pos = event.position_transformed(output_geo.size) + output_geo.loc.to_f64();
+                self.pointer_location = pos;
+                let focus = self.surface_under(pos);
+                if let Some((surface, _)) = &focus {
+                    if let Some(idx) = self.views.iter().position(|v| {
+                        v.window
+                            .wl_surface()
+                            .map(|s| s.as_ref() == surface)
+                            .unwrap_or(false)
+                    }) {
+                        let id = self.views[idx].id;
+                        if !self.views[idx].unmanaged {
+                            self.focus_view(Some(id));
+                        }
+                    } else if let Some((_, _, layer)) = self.layer_above_windows_under(pos)
+                        && layer.can_receive_keyboard_focus()
+                    {
+                        let target = self
+                            .exclusive_layer_surface()
+                            .unwrap_or_else(|| layer.wl_surface().clone());
+                        self.focus_layer_surface(target);
+                    }
+                }
+                let Some(touch) = self.seat.get_touch() else {
+                    return;
+                };
+                let serial = SERIAL_COUNTER.next_serial();
+                touch.down(
+                    self,
+                    focus,
+                    &DownEvent {
+                        slot: event.slot(),
+                        location: pos,
+                        serial,
+                        time: event.time_msec(),
+                    },
+                );
+                touch.frame(self);
+            }
+            InputEvent::TouchMotion { event } => {
+                let Some(output_geo) = self.space.output_geometry(&self.output) else {
+                    return;
+                };
+                let pos = event.position_transformed(output_geo.size) + output_geo.loc.to_f64();
+                let focus = self.surface_under(pos);
+                let Some(touch) = self.seat.get_touch() else {
+                    return;
+                };
+                touch.motion(
+                    self,
+                    focus,
+                    &TouchMotionEvent {
+                        slot: event.slot(),
+                        location: pos,
+                        time: event.time_msec(),
+                    },
+                );
+            }
+            InputEvent::TouchUp { event } => {
+                let Some(touch) = self.seat.get_touch() else {
+                    return;
+                };
+                let serial = SERIAL_COUNTER.next_serial();
+                touch.up(
+                    self,
+                    &UpEvent {
+                        slot: event.slot(),
+                        serial,
+                        time: event.time_msec(),
+                    },
+                );
+            }
+            InputEvent::TouchCancel { .. } => {
+                if let Some(touch) = self.seat.get_touch() {
+                    touch.cancel(self);
+                }
+            }
+            InputEvent::TouchFrame { .. } => {
+                if let Some(touch) = self.seat.get_touch() {
+                    touch.frame(self);
+                }
+            }
             _ => {}
         }
     }

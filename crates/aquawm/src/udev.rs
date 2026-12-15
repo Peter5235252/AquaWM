@@ -14,6 +14,7 @@ use smithay::backend::drm::{DrmDevice, DrmDeviceFd, DrmEvent, DrmEventMetadata};
 use smithay::backend::egl::{EGLContext, EGLDevice};
 use smithay::backend::input::InputEvent;
 use smithay::backend::libinput::{LibinputInputBackend, LibinputSessionInterface};
+use smithay::backend::renderer::ImportDma;
 use smithay::backend::renderer::gles::GlesRenderer;
 use smithay::backend::session::libseat::LibSeatSession;
 use smithay::backend::session::{Event as SessionEvent, Session};
@@ -150,6 +151,7 @@ pub fn init_udev(
                 device.led_update(led_state.into());
             }
             data.state.process_input_event(event);
+            data.request_redraw();
         },
     )?;
 
@@ -279,6 +281,7 @@ fn create_and_store_hardware(
     let render_node = egl_device.try_get_render_node().ok().flatten();
     let context = EGLContext::new(&egl_display)?;
     let mut renderer = aquawm_egl::new_gles_renderer(context)?;
+    data.state.enable_dmabuf(renderer.dmabuf_formats());
     let render_formats: Vec<_> = renderer
         .egl_context()
         .dmabuf_render_formats()
@@ -416,7 +419,8 @@ pub fn sync_output_mode(data: &mut CalloopData) {
                 None,
             );
             data.state.shaders.rounded = None;
-            data.state.shaders.blur = None;
+            data.state.shaders.blur_down = None;
+            data.state.shaders.blur_up = None;
             data.state.shaders.border = None;
             data.state.shaders.shadow = None;
             smithay::desktop::layer_map_for_output(&data.state.output).arrange();
@@ -432,7 +436,7 @@ pub fn sync_output_mode(data: &mut CalloopData) {
     }
 }
 
-fn render_hardware(data: &mut CalloopData) {
+pub(crate) fn render_hardware(data: &mut CalloopData) {
     let Some(hw) = data.hardware.as_mut() else {
         return;
     };
@@ -470,6 +474,7 @@ fn render_hardware(data: &mut CalloopData) {
         }
     }
 
+    let mut needs_animation_tick = false;
     let rendered = {
         let elements = render::build_output_elements(&mut hw.renderer, state, logical_size);
         match hw.drm_output.render_frame(
@@ -485,6 +490,10 @@ fn render_hardware(data: &mut CalloopData) {
                     if let Err(e) = hw.drm_output.queue_frame(()) {
                         warn!("DRM queue_frame failed: {e}");
                     }
+                } else {
+                    // Smithay does not schedule a VBlank for an empty frame;
+                    // if an animation is still running, tick it ourselves.
+                    needs_animation_tick = true;
                 }
                 true
             }
@@ -513,6 +522,9 @@ fn render_hardware(data: &mut CalloopData) {
         state.space.refresh();
         state.popups.cleanup();
         let _ = state.display_handle.flush_clients();
+    }
+    if needs_animation_tick && data.state.has_running_animations() {
+        data.request_redraw_after(std::time::Duration::from_millis(16));
     }
 }
 

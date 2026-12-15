@@ -1,8 +1,14 @@
 //! Smithay handler trait implementations and client state.
 
-use crate::state::{AquaWM, SelectionOwner, selection_index};
+use crate::state::{AquaWM, SelectionOwner, initial_configure_sent, selection_index};
+use smithay::backend::allocator::Buffer;
+use smithay::backend::allocator::dmabuf::Dmabuf;
 use smithay::backend::renderer::utils::on_commit_buffer_handler;
-use smithay::desktop::{PopupKind, find_popup_root_surface, get_popup_toplevel_coords};
+use smithay::desktop::{
+    PopupGrab, PopupKeyboardGrab, PopupKind, PopupPointerGrab, find_popup_root_surface,
+    get_popup_toplevel_coords,
+};
+use smithay::input::pointer::PointerHandle;
 use smithay::input::{Seat, SeatHandler, SeatState};
 use smithay::reexports::wayland_server::backend::{
     ClientData, ClientId as WaylandClientId, DisconnectReason,
@@ -15,7 +21,27 @@ use smithay::reexports::wayland_server::{Client, Resource};
 use smithay::utils::SERIAL_COUNTER;
 use smithay::utils::{Logical, Point, Serial};
 use smithay::wayland::buffer::BufferHandler;
-use smithay::wayland::compositor::{CompositorClientState, CompositorHandler, CompositorState};
+use smithay::wayland::compositor::{
+    CompositorClientState, CompositorHandler, CompositorState, with_states,
+};
+use smithay::wayland::dmabuf::{DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier};
+use smithay::wayland::foreign_toplevel_list::{
+    ForeignToplevelListHandler, ForeignToplevelListState,
+};
+use smithay::wayland::fractional_scale::{FractionalScaleHandler, with_fractional_scale};
+use smithay::wayland::idle_inhibit::IdleInhibitHandler;
+use smithay::wayland::keyboard_shortcuts_inhibit::{
+    KeyboardShortcutsInhibitHandler, KeyboardShortcutsInhibitState, KeyboardShortcutsInhibitor,
+};
+use smithay::wayland::pointer_constraints::{PointerConstraintsHandler, with_pointer_constraint};
+use smithay::wayland::session_lock::{
+    LockSurface, SessionLockHandler, SessionLockManagerState, SessionLocker,
+};
+use smithay::wayland::shell::xdg::decoration::XdgDecorationHandler;
+use smithay::wayland::tablet_manager::TabletSeatHandler;
+use smithay::wayland::xdg_activation::{
+    XdgActivationHandler, XdgActivationState, XdgActivationToken, XdgActivationTokenData,
+};
 use smithay::wayland::output::OutputHandler;
 use smithay::wayland::selection::data_device::{
     ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
@@ -45,6 +71,7 @@ use smithay::wayland::xwayland_shell::{XWaylandShellHandler, XWaylandShellState}
 use smithay::xwayland::xwm::{
     Reorder, ResizeEdge as XwmResizeEdge, WmWindowProperty, X11Window, XwmId,
 };
+use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode;
 use smithay::xwayland::{X11Surface, X11Wm, XwmHandler};
 use std::os::unix::io::OwnedFd;
 use tracing::{debug, error, warn};
@@ -82,6 +109,27 @@ impl CompositorHandler for AquaWM {
 
 impl BufferHandler for AquaWM {
     fn buffer_destroyed(&mut self, _buffer: &wl_buffer::WlBuffer) {}
+}
+
+impl DmabufHandler for AquaWM {
+    fn dmabuf_state(&mut self) -> &mut DmabufState {
+        &mut self.dmabuf_state
+    }
+
+    fn dmabuf_imported(
+        &mut self,
+        _global: &DmabufGlobal,
+        dmabuf: Dmabuf,
+        notifier: ImportNotifier,
+    ) {
+        if let Some(formats) = &self.dmabuf_formats
+            && !formats.contains(&dmabuf.format())
+        {
+            notifier.failed();
+            return;
+        }
+        let _ = notifier.successful::<Self>();
+    }
 }
 
 impl ShmHandler for AquaWM {
@@ -230,6 +278,154 @@ impl WlrLayerShellHandler for AquaWM {
     }
 }
 
+impl TabletSeatHandler for AquaWM {}
+
+impl ForeignToplevelListHandler for AquaWM {
+    fn foreign_toplevel_list_state(&mut self) -> &mut ForeignToplevelListState {
+        &mut self.foreign_toplevel_list_state
+    }
+}
+
+impl FractionalScaleHandler for AquaWM {
+    fn new_fractional_scale(&mut self, surface: WlSurface) {
+        let scale = self.output.current_scale().fractional_scale().max(0.5);
+        with_states(&surface, |states| {
+            with_fractional_scale(states, |fs| {
+                fs.set_preferred_scale(scale);
+            });
+        });
+    }
+}
+
+impl IdleInhibitHandler for AquaWM {
+    fn inhibit(&mut self, surface: WlSurface) {
+        if !self.idle_inhibitors.contains(&surface) {
+            self.idle_inhibitors.push(surface);
+        }
+    }
+
+    fn uninhibit(&mut self, surface: WlSurface) {
+        self.idle_inhibitors.retain(|s| *s != surface);
+    }
+}
+
+impl KeyboardShortcutsInhibitHandler for AquaWM {
+    fn keyboard_shortcuts_inhibit_state(&mut self) -> &mut KeyboardShortcutsInhibitState {
+        &mut self.keyboard_shortcuts_inhibit_state
+    }
+
+    fn new_inhibitor(&mut self, inhibitor: KeyboardShortcutsInhibitor) {
+        inhibitor.activate();
+    }
+}
+
+impl XdgActivationHandler for AquaWM {
+    fn activation_state(&mut self) -> &mut XdgActivationState {
+        &mut self.xdg_activation_state
+    }
+
+    fn request_activation(
+        &mut self,
+        token: XdgActivationToken,
+        token_data: XdgActivationTokenData,
+        surface: WlSurface,
+    ) {
+        let valid = token_data.timestamp.elapsed().as_secs() < 10;
+        let _ = self.xdg_activation_state.remove_token(&token);
+        if !valid {
+            return;
+        }
+        let Some(idx) = self.view_index_by_surface(&surface) else {
+            return;
+        };
+        let id = self.views[idx].id;
+        let ws = self.views[idx].workspace;
+        if ws != self.active_workspace {
+            let _ = self.switch_workspace(ws);
+        }
+        self.focus_view(Some(id));
+    }
+}
+
+impl XdgDecorationHandler for AquaWM {
+    fn new_decoration(&mut self, toplevel: ToplevelSurface) {
+        advertise_client_side_decoration(&toplevel);
+    }
+
+    fn request_mode(&mut self, toplevel: ToplevelSurface, _mode: Mode) {
+        advertise_client_side_decoration(&toplevel);
+    }
+
+    fn unset_mode(&mut self, toplevel: ToplevelSurface) {
+        advertise_client_side_decoration(&toplevel);
+    }
+}
+
+fn advertise_client_side_decoration(toplevel: &ToplevelSurface) {
+    toplevel.with_pending_state(|state| {
+        state.decoration_mode = Some(Mode::ClientSide);
+    });
+    if initial_configure_sent(toplevel.wl_surface()) {
+        toplevel.send_pending_configure();
+    }
+}
+
+impl SessionLockHandler for AquaWM {
+    fn lock_state(&mut self) -> &mut SessionLockManagerState {
+        &mut self.session_lock_state
+    }
+
+    fn lock(&mut self, confirmation: SessionLocker) {
+        self.locked = true;
+        self.lock_surfaces.clear();
+        confirmation.lock();
+    }
+
+    fn unlock(&mut self) {
+        self.locked = false;
+        self.lock_surfaces.clear();
+    }
+
+    fn new_surface(&mut self, surface: LockSurface, output: WlOutput) {
+        if !self.locked {
+            return;
+        }
+        self.lock_surfaces.retain(|(s, _)| s.alive());
+        let size = self
+            .output
+            .current_mode()
+            .map(|mode| mode.size)
+            .unwrap_or((1280, 800).into());
+        surface.with_pending_state(|state| {
+            state.size = Some((size.w.max(1) as u32, size.h.max(1) as u32).into());
+        });
+        surface.send_configure();
+        self.lock_surfaces.push((surface, output));
+    }
+}
+
+impl PointerConstraintsHandler for AquaWM {
+    fn new_constraint(&mut self, surface: &WlSurface, pointer: &PointerHandle<Self>) {
+        if pointer.current_focus().as_ref() == Some(surface) {
+            with_pointer_constraint::<Self, _, _>(surface, pointer, |constraint| {
+                if let Some(constraint) = constraint
+                    && !constraint.is_active()
+                {
+                    constraint.activate();
+                }
+            });
+        }
+    }
+
+    fn cursor_position_hint(
+        &mut self,
+        _surface: &WlSurface,
+        _pointer: &PointerHandle<Self>,
+        _location: Point<f64, Logical>,
+    ) {
+    }
+}
+
 impl XdgShellHandler for AquaWM {
     fn xdg_shell_state(&mut self) -> &mut XdgShellState {
         &mut self.xdg_shell_state
@@ -260,9 +456,37 @@ impl XdgShellHandler for AquaWM {
         surface.send_repositioned(token);
     }
 
-    fn grab(&mut self, _surface: PopupSurface, _seat: wl_seat::WlSeat, _serial: Serial) {}
+    fn grab(&mut self, surface: PopupSurface, seat: wl_seat::WlSeat, serial: Serial) {
+        let Some(seat) = Seat::from_resource(&seat) else {
+            return;
+        };
+        let popup = PopupKind::Xdg(surface.clone());
+        let Ok(root) = find_popup_root_surface(&popup) else {
+            return;
+        };
+        let grab: PopupGrab<AquaWM> = match self.popups.grab_popup(root, popup, &seat, serial) {
+            Ok(grab) => grab,
+            Err(e) => {
+                debug!("popup grab denied: {e}");
+                return;
+            }
+        };
+        if let Some(keyboard) = seat.get_keyboard() {
+            keyboard.set_grab(self, PopupKeyboardGrab::new(&grab), serial);
+            keyboard.set_focus(self, Some(surface.wl_surface().clone()), serial);
+        }
+        if let Some(pointer) = seat.get_pointer() {
+            pointer.set_grab(
+                self,
+                PopupPointerGrab::new(&grab),
+                serial,
+                smithay::input::pointer::Focus::Keep,
+            );
+        }
+    }
 
     fn move_request(&mut self, surface: ToplevelSurface, seat: wl_seat::WlSeat, serial: Serial) {
+        debug!("xdg move_request");
         let Some(seat) = Seat::from_resource(&seat) else {
             return;
         };
@@ -304,6 +528,7 @@ impl XdgShellHandler for AquaWM {
         serial: Serial,
         edges: smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge,
     ) {
+        debug!("xdg resize_request");
         let Some(seat) = Seat::from_resource(&seat) else {
             return;
         };
@@ -369,6 +594,14 @@ impl XdgShellHandler for AquaWM {
             },
         };
         pointer.set_grab(self, grab, serial, smithay::input::pointer::Focus::Clear);
+    }
+
+    fn maximize_request(&mut self, surface: ToplevelSurface) {
+        self.set_maximized(&surface, true);
+    }
+
+    fn unmaximize_request(&mut self, surface: ToplevelSurface) {
+        self.set_maximized(&surface, false);
     }
 
     fn fullscreen_request(
@@ -564,32 +797,30 @@ impl XwmHandler for AquaWM {
     }
 
     fn maximize_request(&mut self, _xwm: XwmId, window: X11Surface) {
-        let _ = window.set_maximized(true);
-        self.arrange();
+        if let Some(idx) = self.view_index_by_x11(&window) {
+            let id = self.views[idx].id;
+            self.set_view_maximized_by_id(id, true);
+        }
     }
 
     fn unmaximize_request(&mut self, _xwm: XwmId, window: X11Surface) {
-        let _ = window.set_maximized(false);
-        self.arrange();
+        if let Some(idx) = self.view_index_by_x11(&window) {
+            let id = self.views[idx].id;
+            self.set_view_maximized_by_id(id, false);
+        }
     }
 
     fn fullscreen_request(&mut self, _xwm: XwmId, window: X11Surface) {
-        let _ = window.set_fullscreen(true);
         if let Some(idx) = self.view_index_by_x11(&window) {
-            self.views[idx].fullscreen = true;
             let id = self.views[idx].id;
-            self.arrange();
-            self.focus_view(Some(id));
+            self.set_view_fullscreen_by_id(id, true);
         }
     }
 
     fn unfullscreen_request(&mut self, _xwm: XwmId, window: X11Surface) {
-        let _ = window.set_fullscreen(false);
         if let Some(idx) = self.view_index_by_x11(&window) {
-            self.views[idx].fullscreen = false;
             let id = self.views[idx].id;
-            self.arrange();
-            self.focus_view(Some(id));
+            self.set_view_fullscreen_by_id(id, false);
         }
     }
 
@@ -635,6 +866,18 @@ impl XwmHandler for AquaWM {
 
 // Delegate trait implementations to the corresponding Smithay states.
 smithay::delegate_compositor!(AquaWM);
+smithay::delegate_dmabuf!(AquaWM);
+smithay::delegate_viewporter!(AquaWM);
+smithay::delegate_fractional_scale!(AquaWM);
+smithay::delegate_xdg_activation!(AquaWM);
+smithay::delegate_idle_inhibit!(AquaWM);
+smithay::delegate_keyboard_shortcuts_inhibit!(AquaWM);
+smithay::delegate_cursor_shape!(AquaWM);
+smithay::delegate_foreign_toplevel_list!(AquaWM);
+smithay::delegate_xdg_decoration!(AquaWM);
+smithay::delegate_relative_pointer!(AquaWM);
+smithay::delegate_pointer_constraints!(AquaWM);
+smithay::delegate_session_lock!(AquaWM);
 smithay::delegate_shm!(AquaWM);
 smithay::delegate_seat!(AquaWM);
 smithay::delegate_data_device!(AquaWM);

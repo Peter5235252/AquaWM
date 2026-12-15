@@ -187,6 +187,7 @@ dependencies = [
  "aquawm-core",
  "aquawm-proto",
  "clap",
+ "serde",
  "serde_json",
 ]
 

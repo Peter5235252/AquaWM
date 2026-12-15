@@ -2,6 +2,7 @@
 
 use aquawm_config::{Client, default_socket_path};
 use aquawm_core::Action;
+use aquawm_core::tiling::Layout;
 use aquawm_proto::{self as proto, PROTOCOL_VERSION, method};
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
@@ -35,6 +36,18 @@ enum Command {
         #[arg(trailing_var_arg = true)]
         args: Vec<String>,
     },
+    /// Close a window by id.
+    Close { id: u64 },
+    /// Focus a window by id.
+    Focus { id: u64 },
+    /// Move a window to a zero-based workspace.
+    Move { id: u64, workspace: u8 },
+    /// Make a window floating by id.
+    Float { id: u64 },
+    /// Make a window tiled by id.
+    Unfloat { id: u64 },
+    /// Switch to a zero-based workspace.
+    SwitchWorkspace { workspace: u8 },
     /// Print compositor events until interrupted.
     Events,
     /// Ask the compositor to quit.
@@ -68,6 +81,14 @@ fn parse_action(action: &str, args: &[String]) -> Result<Action, String> {
                 json!({ "notify": { "name": args[0] } })
             }
             "spawn" => json!({ "spawn": { "argv": args } }),
+            "layout" => {
+                if args.len() != 1 {
+                    return Err("layout takes exactly one layout name".into());
+                }
+                let layout = Layout::from_name(&args[0])
+                    .ok_or_else(|| format!("unknown layout: {}", args[0]))?;
+                json!({ "layout": layout.name() })
+            }
             _ => return Err(format!("action '{action}' does not take arguments")),
         }
     };
@@ -153,6 +174,43 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
                 .map_err(|e| e.to_string())?;
             Ok(print_response(&resp))
         }
+        Command::Close { id } => window_call(
+            cli.socket.as_ref(),
+            method::CLOSE_WINDOW,
+            proto::WindowParams { id },
+        ),
+        Command::Focus { id } => window_call(
+            cli.socket.as_ref(),
+            method::FOCUS_WINDOW,
+            proto::WindowParams { id },
+        ),
+        Command::Move { id, workspace } => window_call(
+            cli.socket.as_ref(),
+            method::MOVE_WINDOW,
+            proto::MoveWindowParams { id, workspace },
+        ),
+        Command::Float { id } => window_call(
+            cli.socket.as_ref(),
+            method::SET_WINDOW_FLOATING,
+            proto::SetWindowFloatingParams { id, floating: true },
+        ),
+        Command::Unfloat { id } => window_call(
+            cli.socket.as_ref(),
+            method::SET_WINDOW_FLOATING,
+            proto::SetWindowFloatingParams {
+                id,
+                floating: false,
+            },
+        ),
+        Command::SwitchWorkspace { workspace } => {
+            let mut client = connect(cli.socket.as_ref())?;
+            let params = serde_json::to_value(proto::SwitchWorkspaceParams { workspace })
+                .map_err(|e| e.to_string())?;
+            let resp = client
+                .call(method::SWITCH_WORKSPACE, Some(params))
+                .map_err(|e| e.to_string())?;
+            Ok(print_response(&resp))
+        }
         Command::Events => {
             let mut client = connect(cli.socket.as_ref())?;
             while let Some(value) = client.read_raw().map_err(|e| e.to_string())? {
@@ -175,6 +233,19 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             Ok(print_response(&resp))
         }
     }
+}
+
+fn window_call<T: serde::Serialize>(
+    socket: Option<&PathBuf>,
+    method_name: &str,
+    params: T,
+) -> Result<ExitCode, String> {
+    let mut client = connect(socket)?;
+    let params = serde_json::to_value(params).map_err(|e| e.to_string())?;
+    let resp = client
+        .call(method_name, Some(params))
+        .map_err(|e| e.to_string())?;
+    Ok(print_response(&resp))
 }
 
 fn main() -> ExitCode {
@@ -219,6 +290,15 @@ mod tests {
             parse_action(r#"{"workspace": 4}"#, &[]).unwrap(),
             Action::Workspace(4)
         );
+        assert_eq!(
+            parse_action("layout", &["grid".into()]).unwrap(),
+            Action::Layout(Layout::Grid)
+        );
+        assert_eq!(
+            parse_action("toggle-fullscreen", &[]).unwrap(),
+            Action::ToggleFullscreen
+        );
+        assert!(parse_action("layout", &["nope".into()]).is_err());
         assert!(parse_action("close", &["extra".into()]).is_err());
         assert!(parse_action("workspace", &["nope".into()]).is_err());
     }

@@ -343,6 +343,10 @@ pub struct WindowState {
     pub workspace: u8,
     pub floating: bool,
     pub fullscreen: bool,
+    #[serde(default)]
+    pub maximized: bool,
+    #[serde(default)]
+    pub sticky: bool,
     pub focused: bool,
     pub x: i32,
     pub y: i32,
@@ -638,6 +642,8 @@ mod tests {
                 workspace: 0,
                 floating: false,
                 fullscreen: false,
+                maximized: false,
+                sticky: false,
                 focused: true,
                 x: 0,
                 y: 0,
