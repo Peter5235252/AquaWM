@@ -31,3 +31,6 @@ unsafe_code = "forbid"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+[patch.crates-io]
+smithay = { path = "vendor/smithay" }

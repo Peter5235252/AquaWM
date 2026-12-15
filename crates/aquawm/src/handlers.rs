@@ -164,6 +164,9 @@ impl SeatHandler for AquaWM {
         let client = focused.and_then(|s| dh.get_client(s.id()).ok());
         set_data_device_focus(dh, seat, client);
         seat.text_input().set_focus(focused.cloned());
+        if let (Some(pad), Some(tablet)) = (&self.tablet_pad, &self.tablet_handle) {
+            pad.set_focus(focused.cloned(), tablet);
+        }
     }
 }
 

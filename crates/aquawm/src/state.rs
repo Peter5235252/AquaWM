@@ -67,7 +67,9 @@ use smithay::wayland::shell::wlr_layer::{
 use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
 use smithay::wayland::shell::xdg::{ToplevelSurface, XdgShellState, XdgToplevelSurfaceData};
 use smithay::wayland::shm::ShmState;
-use smithay::wayland::tablet_manager::{TabletHandle, TabletManagerState, TabletToolHandle};
+use smithay::wayland::tablet_manager::{
+    PadDescriptor, PadHandle, TabletHandle, TabletManagerState, TabletToolHandle,
+};
 use smithay::wayland::text_input::TextInputManagerState;
 use smithay::wayland::viewporter::ViewporterState;
 use smithay::wayland::virtual_keyboard::VirtualKeyboardManagerState;
@@ -312,6 +314,8 @@ pub struct AquaWM {
     pub tablet_manager_state: TabletManagerState,
     pub tablet_handle: Option<TabletHandle>,
     pub tablet_tools: HashMap<TabletToolDescriptor, TabletToolHandle>,
+    pub tablet_pad: Option<PadHandle>,
+    pub tablet_pad_descriptor: Option<PadDescriptor>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -652,6 +656,8 @@ impl AquaWM {
             tablet_manager_state,
             tablet_handle: None,
             tablet_tools: HashMap::new(),
+            tablet_pad: None,
+            tablet_pad_descriptor: None,
         })
     }
 

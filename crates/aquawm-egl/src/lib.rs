@@ -281,3 +281,18 @@ pub fn write_dmabuf_rgba(
     let _ = dmabuf.sync_plane(0, DmabufSyncFlags::WRITE | DmabufSyncFlags::END);
     Ok(())
 }
+
+/// Safe wrapper around calloop's unsafe `Poll::register` for a borrowed FD
+/// that is owned by a long-lived event source.
+#[allow(unsafe_code)]
+pub fn poll_register<F: AsFd>(
+    poll: &mut Poll,
+    fd: &F,
+    interest: Interest,
+    mode: Mode,
+    token: Token,
+) -> CalloopResult<()> {
+    // SAFETY: calloop's Poll::register requires the FD to remain alive while
+    // registered; the caller keeps the owning source alive until unregister.
+    unsafe { poll.register(fd, interest, mode, token) }
+}

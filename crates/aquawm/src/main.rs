@@ -5,6 +5,7 @@ mod grabs;
 mod handlers;
 mod imagecopy;
 mod input;
+mod pad_input;
 mod render;
 mod screencopy;
 mod state;

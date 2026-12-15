@@ -25,7 +25,9 @@ use smithay::reexports::drm::control::{Device as _, ModeTypeFlags, connector, cr
 use smithay::reexports::input::{DeviceCapability, Libinput};
 use smithay::reexports::rustix::fs::OFlags;
 use smithay::utils::{DeviceFd, IsAlive, Logical, Size, Transform};
-use smithay::wayland::tablet_manager::{TabletDescriptor, TabletSeatTrait};
+use smithay::wayland::tablet_manager::{
+    PadDescriptor, PadGroupDescriptor, TabletDescriptor, TabletSeatTrait,
+};
 use tracing::{error, info, warn};
 
 type Allocator = GbmAllocator<DrmDeviceFd>;
@@ -143,6 +145,50 @@ pub fn init_udev(
         .map_err(|e| format!("failed to assign libinput seat: {e:?}"))?;
     let libinput_backend = LibinputInputBackend::new(libinput_context.clone());
 
+    let mut pad_context =
+        Libinput::new_with_udev::<LibinputSessionInterface<LibSeatSession>>(session.clone().into());
+    pad_context
+        .udev_assign_seat(&seat)
+        .map_err(|e| format!("failed to assign pad libinput seat: {e:?}"))?;
+    let pad_input = crate::pad_input::PadInput::new(pad_context.clone());
+    event_loop
+        .handle()
+        .insert_source(pad_input, |event, _, data: &mut CalloopData| {
+            use crate::pad_input::PadEvent;
+            let Some(pad) = data.state.tablet_pad.clone() else {
+                return;
+            };
+            match event {
+                PadEvent::Button {
+                    time,
+                    button,
+                    state,
+                } => {
+                    pad.button(time, button, state);
+                }
+                PadEvent::Ring {
+                    time,
+                    ring,
+                    position,
+                } => {
+                    pad.ring(time, ring, position);
+                }
+                PadEvent::RingStop { time, ring } => pad.ring_stop(time, ring),
+                PadEvent::Strip {
+                    time,
+                    strip,
+                    position,
+                } => {
+                    pad.strip(time, strip, position);
+                }
+                PadEvent::StripStop { time, strip } => pad.strip_stop(time, strip),
+                PadEvent::ModeSwitch { time, group, mode } => {
+                    let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+                    pad.mode_switch(time, serial, group, mode);
+                }
+            }
+        })?;
+
     event_loop.handle().insert_source(
         libinput_backend,
         |mut event, _, data: &mut CalloopData| {
@@ -159,6 +205,60 @@ pub fn init_udev(
                         .add_tablet::<crate::state::AquaWM>(&data.state.display_handle, &desc);
                     data.state.tablet_handle = Some(handle);
                 }
+                if device.has_capability(DeviceCapability::TabletPad) {
+                    let buttons = device.tablet_pad_number_of_buttons().max(0) as u32;
+                    let rings = device.tablet_pad_number_of_rings().max(0) as u32;
+                    let strips = device.tablet_pad_number_of_strips().max(0) as u32;
+                    let groups_n = device.tablet_pad_number_of_mode_groups().max(0) as u32;
+                    let mut groups = Vec::new();
+                    for gi in 0..groups_n.max(1) {
+                        let mut gd = PadGroupDescriptor {
+                            buttons: Vec::new(),
+                            rings: Vec::new(),
+                            strips: Vec::new(),
+                            modes: 1,
+                        };
+                        if let Some(group) = device.tablet_pad_mode_group(gi) {
+                            gd.modes = group.number_of_modes().max(1);
+                            for b in 0..buttons {
+                                if group.has_button(b) {
+                                    gd.buttons.push(b);
+                                }
+                            }
+                            for r in 0..rings {
+                                if group.has_ring(r) {
+                                    gd.rings.push(r);
+                                }
+                            }
+                            for s in 0..strips {
+                                if group.has_strip(s) {
+                                    gd.strips.push(s);
+                                }
+                            }
+                        }
+                        groups.push(gd);
+                    }
+                    let desc = PadDescriptor {
+                        syspath: Some(std::path::PathBuf::from(device.sysname())),
+                        buttons,
+                        groups,
+                    };
+                    let tablet_seat = data.state.seat.tablet_seat();
+                    let handle = tablet_seat
+                        .add_pad::<crate::state::AquaWM>(&data.state.display_handle, &desc);
+                    data.state.tablet_pad = Some(handle);
+                    data.state.tablet_pad_descriptor = Some(desc);
+                    let focus = data
+                        .state
+                        .seat
+                        .get_keyboard()
+                        .and_then(|k| k.current_focus());
+                    if let (Some(pad), Some(tablet)) =
+                        (&data.state.tablet_pad, &data.state.tablet_handle)
+                    {
+                        pad.set_focus(focus, tablet);
+                    }
+                }
             }
             data.state.process_input_event(event);
             data.request_redraw();
@@ -166,11 +266,13 @@ pub fn init_udev(
     )?;
 
     let mut libinput_for_notifier = libinput_context.clone();
+    let mut pad_libinput_for_notifier = pad_context;
     event_loop.handle().insert_source(
         notifier,
         move |event, _, data: &mut CalloopData| match event {
             SessionEvent::PauseSession => {
                 libinput_for_notifier.suspend();
+                pad_libinput_for_notifier.suspend();
                 if let Some(hw) = data.hardware.as_mut() {
                     hw.paused = true;
                     hw.manager.pause();
@@ -178,6 +280,7 @@ pub fn init_udev(
             }
             SessionEvent::ActivateSession => {
                 let _ = libinput_for_notifier.resume();
+                let _ = pad_libinput_for_notifier.resume();
                 let reactivate = if let Some(hw) = data.hardware.as_mut() {
                     hw.paused = false;
                     let result = hw.manager.activate(true);
