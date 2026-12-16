@@ -170,10 +170,8 @@ impl AquaWM {
                                 .unwrap_or_else(|| layer.wl_surface().clone());
                             self.focus_layer_surface(target);
                         }
-                    } else if let Some(window) = self
-                        .space
-                        .element_under(location)
-                        .map(|(window, _)| window.clone())
+                    } else if let Some(window) =
+                        self.window_under(location).map(|(window, _)| window)
                     {
                         if let Some(idx) = self.views.iter().position(|v| v.window == window) {
                             let id = self.views[idx].id;

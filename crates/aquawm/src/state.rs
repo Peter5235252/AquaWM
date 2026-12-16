@@ -237,6 +237,12 @@ pub struct OutputEntry {
     pub output: Output,
     pub active_workspace: u8,
     pub workspace_layouts: Vec<Layout>,
+    /// True for layouts explicitly chosen via layout actions; untouched
+    /// workspaces follow the top-level default when config.layout changes.
+    pub workspace_layout_custom: Vec<bool>,
+    /// Explicit tiling/z-order preference list for managed views on this
+    /// output, independent of ViewEntry storage order and visibility.
+    pub view_order: Vec<u64>,
     pub vrr_active: bool,
     /// Initial placeholder output created before the backend registers its
     /// real outputs; udev removes it when the first DRM output appears.
@@ -250,6 +256,8 @@ impl OutputEntry {
             output,
             active_workspace: 0,
             workspace_layouts: vec![Layout::Master; 9],
+            workspace_layout_custom: vec![false; 9],
+            view_order: Vec::new(),
             vrr_active: false,
             is_placeholder,
         }
@@ -495,6 +503,36 @@ struct RuleOutcome {
     sticky: Option<bool>,
     opacity: Option<f32>,
     border_color: Option<Color>,
+}
+
+fn constrain_floating_xy(
+    bounds: Rect,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    keep_visible: i32,
+) -> (i32, i32) {
+    if bounds.w <= 0 || bounds.h <= 0 {
+        return (x, y);
+    }
+    let keep_x = keep_visible.min(w).max(1);
+    let keep_y = keep_visible.min(h).max(1);
+    let lo_x = bounds.x - w + keep_x;
+    let hi_x = bounds.x + bounds.w - keep_x;
+    let nx = if lo_x <= hi_x {
+        x.clamp(lo_x, hi_x)
+    } else {
+        bounds.x + (bounds.w - w) / 2
+    };
+    let lo_y = bounds.y - h + keep_y;
+    let hi_y = bounds.y + bounds.h - keep_y;
+    let ny = if lo_y <= hi_y {
+        y.clamp(lo_y, hi_y)
+    } else {
+        bounds.y + (bounds.h - h) / 2
+    };
+    (nx, ny)
 }
 
 impl AquaWM {
@@ -938,35 +976,112 @@ impl AquaWM {
         self.next_output_id = self.next_output_id.saturating_add(1);
         let mut entry = OutputEntry::new(id, output, false);
         entry.workspace_layouts = vec![self.config.layout; 9];
+        entry.workspace_layout_custom = vec![false; 9];
         self.outputs.push(entry);
         if self.outputs.len() == 1 || self.output_index_by_id(self.active_output).is_none() {
             self.active_output = id;
         }
+        let active_ws = self
+            .outputs
+            .last()
+            .map(|entry| entry.active_workspace)
+            .unwrap_or(0);
         for view in &mut self.views {
             if view.output == 0 {
                 view.output = id;
+                view.workspace = active_ws;
             }
         }
-        self.touch_scene();
+        self.reflow_outputs();
         id
     }
 
+    /// Compact outputs left-to-right in desktop space after connectors,
+    /// modes, or scales change, shifting views on moved outputs by the same
+    /// delta so relative window positions are preserved.
+    pub fn reflow_outputs(&mut self) {
+        let widths: Vec<i32> = self
+            .outputs
+            .iter()
+            .map(|entry| {
+                self.space
+                    .output_geometry(&entry.output)
+                    .map(|geo| geo.size.w)
+                    .unwrap_or(1)
+                    .max(1)
+            })
+            .collect();
+        let mut shifts: Vec<(u64, i32)> = Vec::with_capacity(self.outputs.len());
+        let mut x = 0i32;
+        for (i, width) in widths.into_iter().enumerate() {
+            let Some(entry) = self.outputs.get(i) else {
+                continue;
+            };
+            let output = entry.output.clone();
+            let id = entry.id;
+            let old_x = self
+                .space
+                .output_geometry(&output)
+                .map(|geo| geo.loc.x)
+                .unwrap_or(x);
+            let new_x = x;
+            self.space.map_output(&output, (new_x, 0));
+            output.change_current_state(None, None, None, Some((new_x, 0).into()));
+            shifts.push((id, new_x - old_x));
+            x = x.saturating_add(width);
+        }
+        for view in &mut self.views {
+            if let Some((_, dx)) = shifts.iter().find(|(id, _)| *id == view.output)
+                && *dx != 0
+            {
+                let dx = *dx;
+                view.x += dx;
+                view.render_x += dx as f32;
+                if let Some(restore) = &mut view.restore_geometry {
+                    restore.0 += dx;
+                }
+                view.blur_cache = None;
+            }
+        }
+        self.touch_scene();
+    }
+
     /// Unmap and remove an output (hot-unplug). Views assigned to it are moved
-    /// to the first remaining output so they remain manageable.
+    /// to the first remaining output and made visible on its active workspace.
     pub fn remove_output(&mut self, id: u64) -> Option<Output> {
         let idx = self.output_index_by_id(id)?;
         let entry = self.outputs.remove(idx);
         self.space.unmap_output(&entry.output);
-        let fallback = self.outputs.first().map(|entry| entry.id).unwrap_or(0);
+        let removed_order = entry.view_order.clone();
+        let (fallback_id, fallback_ws) = self
+            .outputs
+            .first()
+            .map(|entry| (entry.id, entry.active_workspace))
+            .unwrap_or((0, 0));
         if self.active_output == id {
-            self.active_output = fallback;
+            self.active_output = fallback_id;
         }
         for view in &mut self.views {
             if view.output == id {
-                view.output = fallback;
+                view.output = fallback_id;
+                view.workspace = fallback_ws;
+                view.anim = None;
+                view.blur_cache = None;
             }
         }
-        self.touch_scene();
+        if fallback_id != 0
+            && let Some(fallback) = self.output_entry_mut(fallback_id)
+        {
+            for vid in removed_order {
+                if !fallback.view_order.contains(&vid) {
+                    fallback.view_order.push(vid);
+                }
+            }
+        }
+        self.reflow_outputs();
+        self.contain_floating_views();
+        // Also repairs focus if the focused window was on the removed output.
+        self.arrange();
         Some(entry.output)
     }
 
@@ -1026,6 +1141,8 @@ impl AquaWM {
             changed |= self.sync_output_scale_at(idx);
         }
         if changed {
+            self.reflow_outputs();
+            self.contain_floating_views();
             self.update_surface_scales();
             self.arrange();
         } else {
@@ -1539,16 +1656,56 @@ impl AquaWM {
             .unwrap_or(false)
     }
 
+    fn sync_view_order(&mut self) {
+        let live: Vec<(u64, u64)> = self
+            .views
+            .iter()
+            .filter(|v| v.window.alive() && !v.unmanaged)
+            .map(|v| (v.id, v.output))
+            .collect();
+        for entry in &mut self.outputs {
+            let out_id = entry.id;
+            entry
+                .view_order
+                .retain(|id| live.iter().any(|(vid, out)| vid == id && *out == out_id));
+        }
+        for (vid, out_id) in live {
+            if let Some(entry) = self.outputs.iter_mut().find(|entry| entry.id == out_id)
+                && !entry.view_order.contains(&vid)
+            {
+                entry.view_order.push(vid);
+            }
+        }
+    }
+
+    fn ordered_tiled_ids(&self, output_id: u64) -> Vec<u64> {
+        let Some(entry) = self.output_entry(output_id) else {
+            return Vec::new();
+        };
+        entry
+            .view_order
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.view_index_by_id(*id).is_some_and(|idx| {
+                    let v = &self.views[idx];
+                    v.window.alive()
+                        && v.rules_applied
+                        && self.is_view_on_output(output_id, v)
+                        && !v.floating
+                        && !v.fullscreen
+                        && !v.maximized
+                        && !v.unmanaged
+                })
+            })
+            .collect()
+    }
+
     /// Tile active-workspace views, position floating/maximized views, and sync
     /// Space membership with workspace visibility, independently per output.
     pub fn arrange(&mut self) {
         self.touch_scene();
         self.views.retain(|v| v.window.alive());
-        if let Some(focused) = self.focused
-            && self.view_index_by_id(focused).is_none()
-        {
-            self.focused = None;
-        }
         let alive_ids: Vec<u64> = self
             .views
             .iter()
@@ -1556,6 +1713,8 @@ impl AquaWM {
             .map(|v| v.id)
             .collect();
         self.focus_history.retain(|id| alive_ids.contains(id));
+
+        self.sync_view_order();
 
         // Hide views that are not on their output's active workspace. Sticky
         // views stay visible on their own output.
@@ -1614,17 +1773,9 @@ impl AquaWM {
             // uniformly if the cells are too small, so every tiled view is
             // always placed with valid, non-overlapping geometry.
             let tiled: Vec<usize> = self
-                .views
-                .iter()
-                .enumerate()
-                .filter(|(_, v)| {
-                    self.is_view_on_output(out_id, v)
-                        && !v.floating
-                        && !v.fullscreen
-                        && !v.maximized
-                        && !v.unmanaged
-                })
-                .map(|(i, _)| i)
+                .ordered_tiled_ids(out_id)
+                .into_iter()
+                .filter_map(|id| self.view_index_by_id(id))
                 .collect();
             let count = tiled.len() as i32;
             let boxes = tiling::layout_boxes(
@@ -1648,17 +1799,23 @@ impl AquaWM {
                 .iter()
                 .enumerate()
                 .filter(|(_, v)| {
-                    self.is_view_on_output(out_id, v) && v.floating && !v.fullscreen && !v.maximized
+                    v.rules_applied
+                        && self.is_view_on_output(out_id, v)
+                        && v.floating
+                        && !v.fullscreen
+                        && !v.maximized
                 })
                 .map(|(i, _)| i)
                 .collect();
+            let mut cascade_slot = floating
+                .iter()
+                .filter(|idx| self.views[**idx].w > 0 && self.views[**idx].h > 0)
+                .count();
             for idx in floating {
                 if self.views[idx].w <= 0 || self.views[idx].h <= 0 {
-                    let w = 640.min(area.w.max(1));
-                    let h = 480.min(area.h.max(1));
-                    let fx = area.x + (area.w - w) / 2;
-                    let fy = area.y + (area.h - h) / 2;
-                    self.set_view_geometry(idx, fx, fy, w, h);
+                    let rect = Self::default_floating_rect(area, cascade_slot);
+                    cascade_slot += 1;
+                    self.set_view_geometry(idx, rect.x, rect.y, rect.w, rect.h);
                 }
                 let w = self.views[idx].w;
                 let h = self.views[idx].h;
@@ -1672,7 +1829,8 @@ impl AquaWM {
                 .iter()
                 .enumerate()
                 .filter(|(_, v)| {
-                    self.is_view_on_output(out_id, v)
+                    v.rules_applied
+                        && self.is_view_on_output(out_id, v)
                         && v.maximized
                         && !v.fullscreen
                         && !v.unmanaged
@@ -1691,7 +1849,12 @@ impl AquaWM {
                 .views
                 .iter()
                 .enumerate()
-                .filter(|(_, v)| self.is_view_on_output(out_id, v) && v.fullscreen && !v.unmanaged)
+                .filter(|(_, v)| {
+                    v.rules_applied
+                        && self.is_view_on_output(out_id, v)
+                        && v.fullscreen
+                        && !v.unmanaged
+                })
                 .max_by_key(|(idx, v)| (self.focused == Some(v.id), *idx))
                 .map(|(idx, _)| idx);
             if let Some(idx) = fullscreen_idx {
@@ -1719,7 +1882,8 @@ impl AquaWM {
                 })
                 .unwrap_or(false);
             if !still_visible {
-                self.focused = None;
+                let top = self.recent_focus_on_active();
+                self.focus_view(top);
             }
         }
 
@@ -1743,9 +1907,27 @@ impl AquaWM {
     pub fn top_visible_view(&self) -> Option<u64> {
         self.views
             .iter()
-            .rev()
-            .find(|v| self.is_view_on_active(v) && v.window.alive() && !v.unmanaged)
-            .map(|v| v.id)
+            .enumerate()
+            .filter(|(_, v)| {
+                v.rules_applied && self.is_view_on_active(v) && v.window.alive() && !v.unmanaged
+            })
+            .max_by_key(|(idx, v)| {
+                let layer = if v.fullscreen {
+                    40
+                } else if v.maximized {
+                    30
+                } else if v.floating {
+                    20
+                } else {
+                    10
+                };
+                let order = self
+                    .output_entry(v.output)
+                    .and_then(|entry| entry.view_order.iter().position(|id| *id == v.id))
+                    .unwrap_or(*idx);
+                (layer, order, *idx)
+            })
+            .map(|(_, v)| v.id)
     }
 
     fn record_focus_history(&mut self, id: Option<u64>) {
@@ -1778,7 +1960,10 @@ impl AquaWM {
                 self.view_index_by_id(*id)
                     .map(|idx| {
                         let v = &self.views[idx];
-                        self.is_view_on_active(v) && v.window.alive() && !v.unmanaged
+                        v.rules_applied
+                            && self.is_view_on_active(v)
+                            && v.window.alive()
+                            && !v.unmanaged
                     })
                     .unwrap_or(false)
             })
@@ -1792,7 +1977,10 @@ impl AquaWM {
                     .view_index_by_id(*id)
                     .map(|idx| {
                         let v = &self.views[idx];
-                        self.is_view_on_active(v) && v.window.alive() && !v.unmanaged
+                        v.rules_applied
+                            && self.is_view_on_active(v)
+                            && v.window.alive()
+                            && !v.unmanaged
                     })
                     .unwrap_or(false)
         });
@@ -1801,8 +1989,45 @@ impl AquaWM {
         }
     }
 
+    /// Reveal a view's output/workspace if necessary, lay it out, then focus
+    /// it. Returns false if the view no longer exists or is unmanaged.
+    pub fn reveal_and_focus_view(&mut self, id: u64) -> bool {
+        let Some(idx) = self.view_index_by_id(id) else {
+            return false;
+        };
+        if self.views[idx].unmanaged || !self.views[idx].window.alive() {
+            return false;
+        }
+        let (output_id, workspace, sticky) = {
+            let v = &self.views[idx];
+            (v.output, v.workspace, v.sticky)
+        };
+        if self.output_index_by_id(output_id).is_none() {
+            return false;
+        }
+        if let Some(entry) = self.output_entry_mut(output_id)
+            && !sticky
+        {
+            entry.active_workspace = workspace;
+        }
+        self.active_output = output_id;
+        self.mru_cycle = None;
+        self.arrange();
+        self.focus_view(Some(id));
+        self.focused == Some(id)
+    }
+
     pub fn focus_view(&mut self, id: Option<u64>) {
         self.mru_cycle = None;
+        let id = id.filter(|id| {
+            self.view_index_by_id(*id).is_some_and(|idx| {
+                let view = &self.views[idx];
+                view.window.alive()
+                    && !view.unmanaged
+                    && view.rules_applied
+                    && self.is_view_visible_on_its_output(view)
+            })
+        });
         self.set_focus_view(id, true);
     }
 
@@ -1838,7 +2063,6 @@ impl AquaWM {
             {
                 t.send_pending_configure();
             }
-            self.views[idx].mapped_in_space = true;
         }
         let focus_surface = self.effective_keyboard_focus(window_surface);
         if let Some(keyboard) = self.seat.get_keyboard() {
@@ -1861,7 +2085,9 @@ impl AquaWM {
         let visible: Vec<u64> = self
             .views
             .iter()
-            .filter(|v| self.is_view_on_active(v) && v.window.alive() && !v.unmanaged)
+            .filter(|v| {
+                v.rules_applied && self.is_view_on_active(v) && v.window.alive() && !v.unmanaged
+            })
             .map(|v| v.id)
             .collect();
         if visible.is_empty() {
@@ -1869,6 +2095,8 @@ impl AquaWM {
             self.focus_view(None);
             return;
         }
+        let focused_visible = self.focused.filter(|id| visible.contains(id));
+        let continuing = self.mru_cycle.is_some();
         let mut cycle = if let Some(prev) = self.mru_cycle.take() {
             let mut order: Vec<u64> = prev
                 .order
@@ -1888,9 +2116,7 @@ impl AquaWM {
             MruCycle { order, index }
         } else {
             let mut order: Vec<u64> = Vec::with_capacity(visible.len());
-            if let Some(focused) = self.focused
-                && visible.contains(&focused)
-            {
+            if let Some(focused) = focused_visible {
                 order.push(focused);
             }
             let focused = self.focused;
@@ -1907,8 +2133,14 @@ impl AquaWM {
             MruCycle { order, index: 0 }
         };
         let len = cycle.order.len();
-        let step: isize = if dir >= 0 { 1 } else { -1 };
-        cycle.index = ((cycle.index as isize + step).rem_euclid(len as isize)) as usize;
+        if continuing || focused_visible.is_some() {
+            let step: isize = if dir >= 0 { 1 } else { -1 };
+            cycle.index = ((cycle.index as isize + step).rem_euclid(len as isize)) as usize;
+        } else {
+            // No focused window on this output: focus the best candidate
+            // instead of stepping past it.
+            cycle.index = 0;
+        }
         let target = cycle.order[cycle.index];
         self.mru_cycle = Some(cycle);
         if Some(target) != self.focused {
@@ -1920,21 +2152,9 @@ impl AquaWM {
         let Some(focused) = self.focused else {
             return;
         };
-        let order: Vec<usize> = self
-            .views
-            .iter()
-            .enumerate()
-            .filter(|(_, v)| {
-                v.window.alive()
-                    && self.is_view_on_active(v)
-                    && !v.floating
-                    && !v.fullscreen
-                    && !v.maximized
-                    && !v.unmanaged
-            })
-            .map(|(i, _)| i)
-            .collect();
-        let Some(pos) = order.iter().position(|i| self.views[*i].id == focused) else {
+        let output_id = self.active_output_id();
+        let order = self.ordered_tiled_ids(output_id);
+        let Some(pos) = order.iter().position(|id| *id == focused) else {
             return;
         };
         let n = order.len() as isize;
@@ -1942,11 +2162,18 @@ impl AquaWM {
             return;
         }
         let target_pos = ((pos as isize + dir as isize).rem_euclid(n)) as usize;
-        let a = order[pos];
-        let b = order[target_pos];
-        self.views.swap(a, b);
+        let target_id = order[target_pos];
+        let Some(entry) = self.output_entry_mut(output_id) else {
+            return;
+        };
+        let Some(a) = entry.view_order.iter().position(|id| *id == focused) else {
+            return;
+        };
+        let Some(b) = entry.view_order.iter().position(|id| *id == target_id) else {
+            return;
+        };
+        entry.view_order.swap(a, b);
         self.arrange();
-        self.focus_view(Some(focused));
     }
 
     pub fn switch_workspace(&mut self, ws: u8) -> Result<(), RpcError> {
@@ -1969,15 +2196,9 @@ impl AquaWM {
         let prev = entry.active_workspace;
         entry.active_workspace = ws;
         self.mru_cycle = None;
-        if let Some(focused) = self.focused {
-            let still_visible = self
-                .view_index_by_id(focused)
-                .map(|idx| self.is_view_on_active(&self.views[idx]))
-                .unwrap_or(false);
-            if !still_visible {
-                self.focused = None;
-            }
-        }
+        // arrange() repairs focus atomically if the previously focused view
+        // was hidden on this output; the explicit focus below also moves
+        // focus when the old focused view lived on a different output.
         self.arrange();
         self.start_workspace_switch_animation(prev, ws);
         let top = self.recent_focus_on_active();
@@ -1998,15 +2219,6 @@ impl AquaWM {
             return;
         }
         self.active_output = id;
-        if let Some(focused) = self.focused {
-            let belongs = self
-                .view_index_by_id(focused)
-                .map(|i| self.views[i].output == id)
-                .unwrap_or(false);
-            if !belongs {
-                self.focused = None;
-            }
-        }
         self.focus_exclusive_layer();
         let top = self.recent_focus_on_active();
         self.focus_view(top);
@@ -2215,7 +2427,16 @@ impl AquaWM {
         let count = self.workspaces();
         for entry in &mut self.outputs {
             if layout_changed {
-                entry.workspace_layouts = vec![self.config.layout; 9];
+                for ws in 0..9 {
+                    if !entry
+                        .workspace_layout_custom
+                        .get(ws)
+                        .copied()
+                        .unwrap_or(false)
+                    {
+                        entry.workspace_layouts[ws] = self.config.layout;
+                    }
+                }
             }
             if entry.active_workspace >= count {
                 entry.active_workspace = count - 1;
@@ -2245,13 +2466,18 @@ impl AquaWM {
         crate::udev::apply_libinput_config(&self.config.input, &mut self.input_devices);
         self.sync_all_borders(false);
         if rules_changed {
-            for idx in 0..self.views.len() {
-                self.reevaluate_rules_for_view(idx);
+            let ids: Vec<u64> = self.views.iter().map(|v| v.id).collect();
+            for id in ids {
+                if let Some(idx) = self.view_index_by_id(id) {
+                    self.reevaluate_rules_for_view(idx);
+                }
             }
         }
         self.arrange();
-        let top = self.focused.or_else(|| self.top_visible_view());
-        self.focus_view(top);
+        if self.focused.is_none() {
+            let top = self.top_visible_view();
+            self.focus_view(top);
+        }
         info!(
             "config applied rev={} gaps={} mfact={} nmaster={} workspaces={} bindings={}",
             revision,
@@ -2340,9 +2566,7 @@ impl AquaWM {
             Action::ToggleFloating => {
                 if let Some(idx) = self.focused_view_index() {
                     self.views[idx].floating = !self.views[idx].floating;
-                    let id = self.views[idx].id;
                     self.arrange();
-                    self.focus_view(Some(id));
                 }
                 Ok(())
             }
@@ -2365,47 +2589,49 @@ impl AquaWM {
             Action::ToggleSticky => {
                 if let Some(idx) = self.focused_view_index() {
                     self.views[idx].sticky = !self.views[idx].sticky;
-                    let id = self.views[idx].id;
+                    // arrange() keeps focus if still visible, otherwise it
+                    // deactivates this view and focuses the next visible one.
                     self.arrange();
-                    self.focus_view(Some(id));
                 }
                 Ok(())
             }
             Action::CycleLayout => {
                 let next = self.active_layout().next();
                 let ws = self.active_workspace() as usize;
-                if let Some(entry) = self.active_output_entry_mut()
-                    && let Some(slot) = entry.workspace_layouts.get_mut(ws)
-                {
-                    *slot = next;
+                if let Some(entry) = self.active_output_entry_mut() {
+                    if let Some(slot) = entry.workspace_layouts.get_mut(ws) {
+                        *slot = next;
+                    }
+                    if let Some(custom) = entry.workspace_layout_custom.get_mut(ws) {
+                        *custom = true;
+                    }
                 }
                 self.arrange();
-                self.focus_view(self.focused);
                 self.notify(Event::LayoutChanged { layout: next });
                 Ok(())
             }
             Action::Layout(layout) => {
                 let ws = self.active_workspace() as usize;
-                if let Some(entry) = self.active_output_entry_mut()
-                    && let Some(slot) = entry.workspace_layouts.get_mut(ws)
-                {
-                    *slot = layout;
+                if let Some(entry) = self.active_output_entry_mut() {
+                    if let Some(slot) = entry.workspace_layouts.get_mut(ws) {
+                        *slot = layout;
+                    }
+                    if let Some(custom) = entry.workspace_layout_custom.get_mut(ws) {
+                        *custom = true;
+                    }
                 }
                 self.arrange();
-                self.focus_view(self.focused);
                 self.notify(Event::LayoutChanged { layout });
                 Ok(())
             }
             Action::GrowMaster => {
                 self.config.mfact = (self.config.mfact + 0.05).clamp(0.05, 0.95);
                 self.arrange();
-                self.focus_view(self.focused);
                 Ok(())
             }
             Action::ShrinkMaster => {
                 self.config.mfact = (self.config.mfact - 0.05).clamp(0.05, 0.95);
                 self.arrange();
-                self.focus_view(self.focused);
                 Ok(())
             }
             Action::SwapNext => {
@@ -2440,10 +2666,8 @@ impl AquaWM {
                 }
                 if let Some(idx) = self.focused_view_index() {
                     self.views[idx].workspace = ws;
-                    self.focused = None;
+                    self.mru_cycle = None;
                     self.arrange();
-                    let top = self.recent_focus_on_active();
-                    self.focus_view(top);
                 }
                 Ok(())
             }
@@ -2572,9 +2796,8 @@ impl AquaWM {
             if on_active {
                 self.focus_view(Some(id));
             } else {
-                self.focused = None;
                 self.arrange();
-                let top = self.top_visible_view();
+                let top = self.recent_focus_on_active();
                 self.focus_view(top);
             }
         }
@@ -2599,15 +2822,9 @@ impl AquaWM {
         self.views.remove(idx);
         self.focus_history.retain(|h| *h != id);
         self.mru_cycle = None;
-        if self.focused == Some(id) {
-            self.focused = None;
-            self.focus_view(None);
-        }
+        // arrange() sees the focused view is gone, deactivates/focuses the
+        // next candidate and emits FocusChanged (including id: None).
         self.arrange();
-        if self.focused.is_none() {
-            let top = self.recent_focus_on_active();
-            self.focus_view(top);
-        }
         self.notify(Event::WindowClosed { id });
     }
 
@@ -2622,7 +2839,8 @@ impl AquaWM {
         let Some(idx) = self.view_index_by_x11(surface) else {
             return;
         };
-        if self.views[idx].floating {
+        self.touch_scene();
+        if self.views[idx].floating && !self.views[idx].fullscreen && !self.views[idx].maximized {
             if let Some(nx) = x {
                 self.views[idx].x = nx;
                 self.views[idx].render_x = nx as f32;
@@ -2643,6 +2861,12 @@ impl AquaWM {
                 self.views[idx].w,
                 self.views[idx].h,
             );
+            let output_id = self.views[idx].output;
+            let (nx, ny) = self.keep_floating_xy(output_id, nx, ny, nw, nh, 64);
+            self.views[idx].x = nx;
+            self.views[idx].y = ny;
+            self.views[idx].render_x = nx as f32;
+            self.views[idx].render_y = ny as f32;
             let window = self.views[idx].window.clone();
             self.space.map_element(window, (nx, ny), false);
             self.views[idx].configured_size = Some((nw, nh));
@@ -2658,18 +2882,22 @@ impl AquaWM {
         let Some(idx) = self.view_index_by_x11(surface) else {
             return;
         };
-        if !self.views[idx].floating {
+        if !self.views[idx].floating || self.views[idx].fullscreen || self.views[idx].maximized {
             return;
         }
-        self.views[idx].x = geometry.x;
-        self.views[idx].y = geometry.y;
-        self.views[idx].render_x = geometry.x as f32;
-        self.views[idx].render_y = geometry.y as f32;
-        self.views[idx].w = geometry.w.max(1);
-        self.views[idx].h = geometry.h.max(1);
+        self.touch_scene();
+        let w = geometry.w.max(1);
+        let h = geometry.h.max(1);
+        let output_id = self.views[idx].output;
+        let (x, y) = self.keep_floating_xy(output_id, geometry.x, geometry.y, w, h, 64);
+        self.views[idx].x = x;
+        self.views[idx].y = y;
+        self.views[idx].render_x = x as f32;
+        self.views[idx].render_y = y as f32;
+        self.views[idx].w = w;
+        self.views[idx].h = h;
         let window = self.views[idx].window.clone();
-        self.space
-            .map_element(window, (geometry.x, geometry.y), false);
+        self.space.map_element(window, (x, y), false);
     }
 
     pub fn start_x11_grab(
@@ -2680,17 +2908,20 @@ impl AquaWM {
         edges: u8,
         serial: smithay::utils::Serial,
     ) {
+        if !self.prepare_view_for_grab(view_id) {
+            return;
+        }
         let Some(idx) = self.view_index_by_id(view_id) else {
             return;
         };
-        let start_tiled = !self.views[idx].floating && !resize;
-        if start_tiled {
+        if resize && !self.views[idx].floating {
             self.views[idx].floating = true;
             self.arrange();
         }
         let Some(idx) = self.view_index_by_id(view_id) else {
             return;
         };
+        let start_tiled = !self.views[idx].floating && !resize;
         let (x, y, w, h) = (
             self.views[idx].x,
             self.views[idx].y,
@@ -2724,6 +2955,7 @@ impl AquaWM {
             view_id,
             mode,
             last_location: location,
+            detached: !start_tiled,
         };
         if let Some(pointer) = self.seat.get_pointer() {
             pointer.set_grab(self, grab, serial, smithay::input::pointer::Focus::Clear);
@@ -2782,8 +3014,9 @@ impl AquaWM {
         });
         let idx = self.views.len() - 1;
         self.start_open_fade(idx);
+        // Rules need the first commit's app_id/title; focus and layout happen
+        // there so floating/workspace rules see the real metadata.
         self.arrange();
-        self.focus_view(Some(id));
         if let Some(idx) = self.view_index_by_id(id)
             && let Some(state) = self.window_state_for(idx)
         {
@@ -2896,6 +3129,11 @@ impl AquaWM {
         }
         self.views[idx].fullscreen = new_fullscreen;
         self.views[idx].maximized = new_maximized;
+        if new_fullscreen {
+            let output_id = self.views[idx].output;
+            let view_id = self.views[idx].id;
+            self.clear_other_fullscreen(output_id, view_id);
+        }
         if let Some(s) = out.sticky {
             self.views[idx].sticky = s;
         }
@@ -2958,6 +3196,11 @@ impl AquaWM {
                 let _ = x11.set_maximized(new_maximized);
             }
         }
+        if new_fullscreen {
+            let output_id = self.views[idx].output;
+            let view_id = self.views[idx].id;
+            self.clear_other_fullscreen(output_id, view_id);
+        }
         if old.sticky != new.sticky {
             self.views[idx].sticky = new.sticky.unwrap_or(false);
         }
@@ -2966,14 +3209,8 @@ impl AquaWM {
         }
         self.store_rule_outcome(idx, new);
         self.sync_xdg_states(idx);
-        let id = self.views[idx].id;
-        let moved_away = !self.is_view_visible_on_its_output(&self.views[idx]);
+        // arrange() repairs focus atomically if the view became hidden.
         self.arrange();
-        if moved_away && self.focused == Some(id) {
-            self.focused = None;
-            let top = self.recent_focus_on_active();
-            self.focus_view(top);
-        }
     }
 
     pub fn handle_surface_commit(&mut self, surface: &WlSurface) {
@@ -2994,14 +3231,14 @@ impl AquaWM {
             if !self.views[idx].rules_applied {
                 self.apply_rules_to_view(idx);
                 self.arrange();
-                if self.is_view_on_active(&self.views[idx]) {
-                    let id = self.views[idx].id;
-                    self.focus_view(Some(id));
-                } else {
-                    self.focused = None;
-                    self.arrange();
-                    let top = self.recent_focus_on_active();
-                    self.focus_view(top);
+                if let Some(idx) = self.view_index_by_surface(&root) {
+                    if self.is_view_on_active(&self.views[idx]) {
+                        let id = self.views[idx].id;
+                        self.focus_view(Some(id));
+                    } else {
+                        let top = self.recent_focus_on_active();
+                        self.focus_view(top);
+                    }
                 }
                 if let Some(new_idx) = self.view_index_by_surface(&root) {
                     idx = new_idx;
@@ -3053,15 +3290,9 @@ impl AquaWM {
         self.views.remove(idx);
         self.focus_history.retain(|h| *h != id);
         self.mru_cycle = None;
-        if self.focused == Some(id) {
-            self.focused = None;
-            self.focus_view(None);
-        }
+        // arrange() sees the focused view is gone, deactivates/focuses the
+        // next candidate and emits FocusChanged (including id: None).
         self.arrange();
-        if self.focused.is_none() {
-            let top = self.recent_focus_on_active();
-            self.focus_view(top);
-        }
         self.notify(Event::WindowClosed { id });
     }
 
@@ -3117,6 +3348,36 @@ impl AquaWM {
         )
     }
 
+    /// Topmost mapped window whose painted view rectangle and input region
+    /// contain `pos`. Uses the view's layout size (what rendering clips to)
+    /// instead of the client's raw committed surface size.
+    pub fn window_under(&self, pos: Point<f64, Logical>) -> Option<(Window, Point<i32, Logical>)> {
+        for window in self.space.elements().rev() {
+            let Some(view) = self.views.iter().find(|v| &v.window == window) else {
+                continue;
+            };
+            if view.w <= 0 || view.h <= 0 || !view.rules_applied {
+                continue;
+            }
+            let Some(location) = self.space.element_location(window) else {
+                continue;
+            };
+            let rect =
+                Rectangle::<i32, Logical>::new(location, (view.w.max(1), view.h.max(1)).into());
+            if !rect.to_f64().contains(pos) {
+                continue;
+            }
+            let local = pos - location.to_f64();
+            if window
+                .surface_under(local, WindowSurfaceType::ALL)
+                .is_some()
+            {
+                return Some((window.clone(), location));
+            }
+        }
+        None
+    }
+
     pub fn pointer_focus_under(
         &self,
         pos: Point<f64, Logical>,
@@ -3126,7 +3387,7 @@ impl AquaWM {
         {
             return Some((PointerFocus::WlSurface(surface), point));
         }
-        if let Some((window, location)) = self.space.element_under(pos) {
+        if let Some((window, location)) = self.window_under(pos) {
             if let Some(x11) = window.x11_surface() {
                 return x11
                     .surface_under(pos - location.to_f64(), (0, 0), WindowSurfaceType::ALL)
@@ -3159,7 +3420,7 @@ impl AquaWM {
         {
             return Some((surface, point));
         }
-        if let Some((window, location)) = self.space.element_under(pos) {
+        if let Some((window, location)) = self.window_under(pos) {
             return window
                 .surface_under(pos - location.to_f64(), WindowSurfaceType::ALL)
                 .map(|(surface, point)| (surface, (point + location).to_f64()));
@@ -3202,6 +3463,9 @@ impl AquaWM {
             self.views[idx].workspace = target_ws;
             self.active_output = target_id;
         }
+        let (w, h) = (self.views[idx].w.max(1), self.views[idx].h.max(1));
+        let output_id = self.views[idx].output;
+        let (x, y) = self.keep_floating_xy(output_id, x, y, w, h, 64);
         self.views[idx].x = x;
         self.views[idx].y = y;
         self.views[idx].render_x = x as f32;
@@ -3209,7 +3473,6 @@ impl AquaWM {
         self.views[idx].anim = None;
         let window = self.views[idx].window.clone();
         self.space.map_element(window, (x, y), false);
-        let (w, h) = (self.views[idx].w.max(1), self.views[idx].h.max(1));
         self.configure_view(idx, w, h);
     }
 
@@ -3230,15 +3493,6 @@ impl AquaWM {
         self.configure_view(idx, w, h);
     }
 
-    pub fn dock_view(&mut self, id: u64) {
-        let Some(idx) = self.view_index_by_id(id) else {
-            return;
-        };
-        self.views[idx].floating = false;
-        self.arrange();
-        self.focus_view(Some(id));
-    }
-
     /// Start an interactive move/resize grab from a compositor keybinding
     /// (Super+Left-drag / Super+Right-drag).
     pub fn begin_super_drag(
@@ -3248,17 +3502,20 @@ impl AquaWM {
         resize: bool,
         serial: smithay::utils::Serial,
     ) {
+        if !self.prepare_view_for_grab(view_id) {
+            return;
+        }
         let Some(idx) = self.view_index_by_id(view_id) else {
             return;
         };
-        let start_tiled = !self.views[idx].floating;
-        if start_tiled {
+        if resize && !self.views[idx].floating {
             self.views[idx].floating = true;
             self.arrange();
         }
         let Some(idx) = self.view_index_by_id(view_id) else {
             return;
         };
+        let start_tiled = !self.views[idx].floating && !resize;
         let (x, y, w, h) = (
             self.views[idx].x,
             self.views[idx].y,
@@ -3292,6 +3549,7 @@ impl AquaWM {
             view_id,
             mode,
             last_location: location,
+            detached: !start_tiled,
         };
         if let Some(pointer) = self.seat.get_pointer() {
             pointer.set_grab(self, grab, serial, smithay::input::pointer::Focus::Clear);
@@ -3351,6 +3609,8 @@ impl AquaWM {
             return;
         }
         map.arrange();
+        drop(map);
+        self.arrange();
     }
 
     pub fn remove_layer_surface(&mut self, surface: &WlrLayerSurface) {
@@ -3395,6 +3655,158 @@ impl AquaWM {
         }
     }
 
+    fn default_floating_rect(area: Rect, slot: usize) -> Rect {
+        let w = 640.min(area.w.max(1));
+        let h = 480.min(area.h.max(1));
+        let max_x = (area.w - w).max(0);
+        let max_y = (area.h - h).max(0);
+        let step = slot.min(8) as i32;
+        let x = (area.x + (area.w - w) / 2 + step * 32).clamp(area.x, area.x + max_x);
+        let y = (area.y + (area.h - h) / 2 + step * 28).clamp(area.y, area.y + max_y);
+        Rect::new(x, y, w, h)
+    }
+
+    /// Drop any other fullscreen views on the same output so fullscreen is a
+    /// single-window state and no view is left marked fullscreen with stale
+    /// geometry.
+    fn clear_other_fullscreen(&mut self, output_id: u64, keep_id: u64) {
+        let others: Vec<u64> = self
+            .views
+            .iter()
+            .filter(|v| {
+                v.id != keep_id
+                    && v.output == output_id
+                    && v.fullscreen
+                    && !v.unmanaged
+                    && v.window.alive()
+            })
+            .map(|v| v.id)
+            .collect();
+        for id in others {
+            let Some(idx) = self.view_index_by_id(id) else {
+                continue;
+            };
+            let maximized = self.views[idx].maximized;
+            self.views[idx].fullscreen = false;
+            if !maximized {
+                self.restore_special_geometry(idx);
+            }
+            self.sync_xdg_states(idx);
+            if let Some(x11) = self.views[idx].window.x11_surface().cloned() {
+                let _ = x11.set_fullscreen(false);
+            }
+        }
+    }
+
+    /// Leave fullscreen/maximized before an interactive move or resize so
+    /// dragging never moves a special-state window or mutates its saved rect.
+    pub fn prepare_view_for_grab(&mut self, id: u64) -> bool {
+        if self.view_index_by_id(id).is_none() {
+            return false;
+        }
+        if self
+            .view_index_by_id(id)
+            .is_some_and(|idx| self.views[idx].fullscreen)
+        {
+            self.set_view_fullscreen_by_id(id, false);
+        }
+        if self
+            .view_index_by_id(id)
+            .is_some_and(|idx| self.views[idx].maximized)
+        {
+            self.set_view_maximized_by_id(id, false);
+        }
+        self.view_index_by_id(id).is_some()
+    }
+
+    /// Convert a tiled view to floating only once a move drag exceeds the
+    /// click threshold, avoiding a layout flash on a plain Super+drag click.
+    pub fn detach_view_for_drag(&mut self, id: u64) {
+        let Some(idx) = self.view_index_by_id(id) else {
+            return;
+        };
+        if !self.views[idx].floating {
+            self.views[idx].floating = true;
+            self.arrange();
+        }
+    }
+
+    fn floating_bounds(&self, output_id: u64) -> Option<Rect> {
+        self.output_index_by_id(output_id)
+            .and_then(|idx| self.output_rect_for(idx))
+            .or_else(|| self.desktop_bounds())
+    }
+
+    fn keep_floating_xy(
+        &self,
+        output_id: u64,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        keep_visible: i32,
+    ) -> (i32, i32) {
+        let Some(bounds) = self.floating_bounds(output_id) else {
+            return (x, y);
+        };
+        constrain_floating_xy(bounds, x, y, w, h, keep_visible)
+    }
+
+    fn fit_floating_view(&mut self, idx: usize, keep_only: bool) {
+        let v = &self.views[idx];
+        if !v.floating || v.fullscreen || v.maximized || v.unmanaged || !v.window.alive() {
+            return;
+        }
+        let Some(bounds) = self.floating_bounds(v.output) else {
+            return;
+        };
+        if bounds.w <= 0 || bounds.h <= 0 {
+            return;
+        }
+        let (mut x, mut y, mut w, mut h) = (v.x, v.y, v.w.max(1), v.h.max(1));
+        if keep_only {
+            (x, y) = self.keep_floating_xy(v.output, x, y, w, h, 64);
+        } else {
+            w = w.min(bounds.w).max(1);
+            h = h.min(bounds.h).max(1);
+            x = x.clamp(bounds.x, bounds.x + bounds.w - w);
+            y = y.clamp(bounds.y, bounds.y + bounds.h - h);
+        }
+        if (x, y, w, h) == (v.x, v.y, v.w.max(1), v.h.max(1)) {
+            return;
+        }
+        self.touch_scene();
+        let was_mapped = self.views[idx].mapped_in_space;
+        {
+            let v = &mut self.views[idx];
+            v.x = x;
+            v.y = y;
+            v.w = w;
+            v.h = h;
+            v.render_x = x as f32;
+            v.render_y = y as f32;
+            v.anim = None;
+        }
+        if was_mapped {
+            let window = self.views[idx].window.clone();
+            self.space.map_element(window, (x, y), false);
+        }
+        self.configure_view(idx, w, h);
+    }
+
+    pub fn finish_view_grab(&mut self, id: u64) {
+        if let Some(idx) = self.view_index_by_id(id) {
+            self.fit_floating_view(idx, false);
+        }
+    }
+
+    /// Keep floating windows reachable after topology/mode/scale changes.
+    pub fn contain_floating_views(&mut self) {
+        for idx in 0..self.views.len() {
+            self.fit_floating_view(idx, false);
+        }
+    }
+
     pub fn set_view_fullscreen_by_id(&mut self, id: u64, fullscreen: bool) {
         let Some(idx) = self.view_index_by_id(id) else {
             return;
@@ -3404,6 +3816,11 @@ impl AquaWM {
         if fullscreen && !old_fullscreen && !old_maximized {
             self.save_geometry_before_special(idx);
         }
+        if fullscreen {
+            let output_id = self.views[idx].output;
+            self.clear_other_fullscreen(output_id, id);
+        }
+        let idx = self.view_index_by_id(id).unwrap_or(idx);
         self.views[idx].fullscreen = fullscreen;
         if !fullscreen && !self.views[idx].maximized {
             self.restore_special_geometry(idx);
@@ -3415,7 +3832,12 @@ impl AquaWM {
             }
         }
         self.arrange();
-        self.focus_view(Some(id));
+        if self
+            .view_index_by_id(id)
+            .is_some_and(|idx| self.is_view_visible_on_its_output(&self.views[idx]))
+        {
+            self.focus_view(Some(id));
+        }
     }
 
     pub fn set_view_maximized_by_id(&mut self, id: u64, maximized: bool) {
@@ -3438,7 +3860,12 @@ impl AquaWM {
             }
         }
         self.arrange();
-        self.focus_view(Some(id));
+        if self
+            .view_index_by_id(id)
+            .is_some_and(|idx| self.is_view_visible_on_its_output(&self.views[idx]))
+        {
+            self.focus_view(Some(id));
+        }
     }
 
     pub fn set_fullscreen(&mut self, surface: &ToplevelSurface, fullscreen: bool) {
@@ -3633,7 +4060,7 @@ impl AquaWM {
             method::FOCUS_WINDOW => {
                 self.handle_window_command(client, id, req.params, |state, idx| {
                     let id = state.views[idx].id;
-                    state.focus_view(Some(id));
+                    state.reveal_and_focus_view(id);
                 })
             }
             method::SET_WINDOW_FLOATING => {
@@ -3643,9 +4070,14 @@ impl AquaWM {
                     Ok(params) => {
                         if let Some(idx) = self.view_index_by_id(params.id) {
                             self.views[idx].floating = params.floating;
-                            self.arrange();
                             let view_id = self.views[idx].id;
-                            self.focus_view(Some(view_id));
+                            self.arrange();
+                            if self
+                                .view_index_by_id(view_id)
+                                .is_some_and(|i| self.is_view_visible_on_its_output(&self.views[i]))
+                            {
+                                self.focus_view(Some(view_id));
+                            }
                             self.respond(client, id, Value::Null);
                         } else {
                             self.respond_error(
@@ -3678,9 +4110,12 @@ impl AquaWM {
                             );
                         } else if let Some(idx) = self.view_index_by_id(params.id) {
                             self.views[idx].workspace = params.workspace;
+                            self.mru_cycle = None;
                             self.arrange();
-                            let top = self.top_visible_view();
-                            self.focus_view(top);
+                            if self.focused.is_none() {
+                                let top = self.recent_focus_on_active();
+                                self.focus_view(top);
+                            }
                             self.respond(client, id, Value::Null);
                         } else {
                             self.respond_error(
@@ -3817,4 +4252,43 @@ pub fn make_default_cursor() -> (Vec<u8>, i32, i32) {
         }
     }
     (pixels, W, H)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_floating_rect_cascades_inside_area() {
+        let area = Rect::new(0, 0, 1280, 800);
+        let first = AquaWM::default_floating_rect(area, 0);
+        assert_eq!((first.w, first.h), (640, 480));
+        assert_eq!(first.x, 320);
+        assert_eq!(first.y, 160);
+        for slot in 0..32 {
+            let r = AquaWM::default_floating_rect(area, slot);
+            assert!(r.x >= area.x && r.y >= area.y);
+            assert!(r.x + r.w <= area.x + area.w);
+            assert!(r.y + r.h <= area.y + area.h);
+        }
+    }
+
+    #[test]
+    fn floating_constraint_keeps_window_reachable() {
+        let bounds = Rect::new(1920, 0, 1920, 1080);
+        let (x, y) = constrain_floating_xy(bounds, 99999, 99999, 400, 300, 64);
+        assert_eq!(x, bounds.x + bounds.w - 64);
+        assert_eq!(y, bounds.y + bounds.h - 64);
+        assert!(x + 400 > bounds.x + bounds.w);
+        assert!(y + 300 > bounds.y + bounds.h);
+
+        let (x, y) = constrain_floating_xy(bounds, -99999, -99999, 400, 300, 64);
+        assert_eq!(x, bounds.x - 400 + 64);
+        assert_eq!(y, bounds.y - 300 + 64);
+
+        // Larger than its output: still overlays the output instead of panicking.
+        let (x, y) = constrain_floating_xy(bounds, 0, 0, 3000, 2000, 64);
+        assert!(x < bounds.x + bounds.w && x + 3000 > bounds.x);
+        assert!(y < bounds.y + bounds.h && y + 2000 > bounds.y);
+    }
 }

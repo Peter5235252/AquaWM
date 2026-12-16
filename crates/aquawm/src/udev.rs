@@ -853,6 +853,8 @@ pub fn sync_output_mode(data: &mut CalloopData) {
         for idx in 0..data.outputs.len() {
             data.sync_output_scale_at(idx);
         }
+        data.reflow_outputs();
+        data.contain_floating_views();
         data.update_surface_scales();
         data.arrange();
         if data.gamma_lut.is_some() {

@@ -424,11 +424,7 @@ impl XdgActivationHandler for AquaWM {
             return;
         };
         let id = self.views[idx].id;
-        let ws = self.views[idx].workspace;
-        if ws != self.active_workspace() {
-            let _ = self.switch_workspace(ws);
-        }
-        self.focus_view(Some(id));
+        self.reveal_and_focus_view(id);
     }
 }
 
@@ -591,14 +587,13 @@ impl XdgShellHandler for AquaWM {
             return;
         };
         let view_id = self.views[idx].id;
-        let start_tiled = !self.views[idx].floating;
-        if start_tiled {
-            self.views[idx].floating = true;
-            self.arrange();
+        if !self.prepare_view_for_grab(view_id) {
+            return;
         }
         let Some(idx) = self.view_index_by_id(view_id) else {
             return;
         };
+        let start_tiled = !self.views[idx].floating;
         let (x, y) = (self.views[idx].x, self.views[idx].y);
         let grab = crate::grabs::ViewGrab {
             last_location: start_data.location,
@@ -609,6 +604,7 @@ impl XdgShellHandler for AquaWM {
                 orig_x: x,
                 orig_y: y,
             },
+            detached: !start_tiled,
         };
         pointer.set_grab(self, grab, serial, smithay::input::pointer::Focus::Clear);
     }
@@ -634,8 +630,13 @@ impl XdgShellHandler for AquaWM {
             return;
         };
         let view_id = self.views[idx].id;
-        let start_tiled = !self.views[idx].floating;
-        if start_tiled {
+        if !self.prepare_view_for_grab(view_id) {
+            return;
+        }
+        let Some(idx) = self.view_index_by_id(view_id) else {
+            return;
+        };
+        if !self.views[idx].floating {
             self.views[idx].floating = true;
             self.arrange();
         }
@@ -685,6 +686,7 @@ impl XdgShellHandler for AquaWM {
                 orig_w: w,
                 orig_h: h,
             },
+            detached: true,
         };
         pointer.set_grab(self, grab, serial, smithay::input::pointer::Focus::Clear);
     }

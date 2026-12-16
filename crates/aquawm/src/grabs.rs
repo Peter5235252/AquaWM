@@ -37,6 +37,8 @@ pub struct ViewGrab {
     pub view_id: u64,
     pub mode: GrabMode,
     pub last_location: Point<f64, Logical>,
+    /// False only while a tiled move drag is still below the click threshold.
+    pub detached: bool,
 }
 
 impl PointerGrab<AquaWM> for ViewGrab {
@@ -51,7 +53,18 @@ impl PointerGrab<AquaWM> for ViewGrab {
         self.last_location = event.location;
         let delta = event.location - self.start_data.location;
         match self.mode {
-            GrabMode::Move { orig_x, orig_y, .. } => {
+            GrabMode::Move {
+                start_tiled,
+                orig_x,
+                orig_y,
+            } => {
+                if start_tiled && !self.detached {
+                    if delta.x * delta.x + delta.y * delta.y <= 16.0 {
+                        return;
+                    }
+                    data.detach_view_for_drag(self.view_id);
+                    self.detached = true;
+                }
                 let nx = orig_x + delta.x.round() as i32;
                 let ny = orig_y + delta.y.round() as i32;
                 data.move_view_to(self.view_id, nx, ny);
@@ -118,22 +131,10 @@ impl PointerGrab<AquaWM> for ViewGrab {
     ) {
         handle.button(data, event);
         if !handle.current_pressed().contains(&self.start_data.button) {
-            let start_tiled = match self.mode {
-                GrabMode::Move { start_tiled, .. } => start_tiled,
-                GrabMode::Resize { .. } => false,
-            };
-            // A click/release without real pointer travel on a tiled window
-            // keeps it tiled; dragging it away detaches it as a floating
-            // window at the dropped location.
-            let moved = {
-                let dx = self.last_location.x - self.start_data.location.x;
-                let dy = self.last_location.y - self.start_data.location.y;
-                dx * dx + dy * dy > 16.0
-            };
+            // A click without crossing the drag threshold never detached the
+            // tiled window, so there is no layout flash and no dock needed.
             handle.unset_grab(self, data, event.serial, event.time, true);
-            if start_tiled && !moved {
-                data.dock_view(self.view_id);
-            }
+            data.finish_view_grab(self.view_id);
         }
     }
 

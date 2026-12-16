@@ -1238,21 +1238,10 @@ pub fn build_output_elements(
     }
 
     // ----- windows (rounded corners via offscreen texture + shader) -----
-    let capture_frames = state.config.animations.enabled
-        && state.config.animations.window_close
-        && state.config.animations.duration_ms > 0;
-    let has_fullscreen = state
-        .views
-        .iter()
-        .any(|v| state.is_view_on_output(output_id, v) && v.window.alive() && v.fullscreen);
-    let any_fade = state.views.iter().any(|v| {
-        state.is_view_on_output(output_id, v)
-            && v.window.alive()
-            && !v.fullscreen
-            && v.opacity < 0.999
-    });
-    let use_rounded =
-        (radius > 0 || any_fade || capture_frames || blur_programs.is_some()) && !has_fullscreen;
+    // Always use the clipped offscreen path when available so painted content
+    // exactly matches the view rectangle used for hit-testing, even for
+    // clients that ignore a configure size or have effects disabled.
+    let use_rounded = true;
     let rounded_program = if radius > 0 {
         ensure_rounded_shader(renderer, &mut state.shaders).ok()
     } else {
@@ -1329,9 +1318,9 @@ pub fn build_output_elements(
             .elements()
             .filter_map(|window| state.views.iter().find(|v| &v.window == window))
             .filter(|v| {
-                state.is_view_on_output(output_id, v)
+                v.rules_applied
+                    && state.is_view_on_output(output_id, v)
                     && v.window.alive()
-                    && !v.fullscreen
                     && v.w > 0
                     && v.h > 0
             })
@@ -1357,6 +1346,8 @@ pub fn build_output_elements(
                 continue;
             };
             let window = state.views[idx].window.clone();
+            let is_fullscreen = state.views[idx].fullscreen;
+            let view_radius = if is_fullscreen { 0 } else { radius };
             // Match Space's placement: the surface-tree origin is offset by
             // the window geometry location (e.g. client-side decoration
             // margins), so align the slot origin to the window geometry.
@@ -1490,7 +1481,7 @@ pub fn build_output_elements(
                 Some((w, h).into()),
                 Kind::Unspecified,
             );
-            if radius > 0 {
+            if view_radius > 0 {
                 let Some(program) = rounded_program.clone() else {
                     continue;
                 };
@@ -1498,7 +1489,7 @@ pub fn build_output_elements(
                     Uniform::new("size", UniformValue::_2f(phys.w as f32, phys.h as f32)),
                     Uniform::new(
                         "radius",
-                        UniformValue::_1f(radius as f32 * scale_val as f32),
+                        UniformValue::_1f(view_radius as f32 * scale_val as f32),
                     ),
                 ];
                 let shader = TextureShaderElement::new(inner, program, uniforms);
@@ -1506,7 +1497,7 @@ pub fn build_output_elements(
             } else {
                 elements.push(OutputElement::Texture(inner));
             }
-            if blur_programs.is_some() {
+            if blur_programs.is_some() && !is_fullscreen {
                 // Raw surface elements of this window become part of the
                 // backdrop for windows stacked above it.
                 let abs_origin = Point::<i32, Physical>::from((
