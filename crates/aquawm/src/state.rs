@@ -845,15 +845,19 @@ impl AquaWM {
             let map = layer_map_for_output(&entry.output);
             map.non_exclusive_zone()
         };
-        let mut area = Rect::new(
-            full.x + zone.loc.x,
-            full.y + zone.loc.y,
-            zone.size.w,
-            zone.size.h,
-        );
+        // Keep the usable area inside the output even if a layer surface
+        // reserves more space than the output has.
+        let max_x = full.w.saturating_sub(1).max(0);
+        let max_y = full.h.saturating_sub(1).max(0);
+        let off_x = zone.loc.x.clamp(0, max_x);
+        let off_y = zone.loc.y.clamp(0, max_y);
+        let w = zone.size.w.max(1).min(full.w - off_x).max(1);
+        let h = zone.size.h.max(1).min(full.h - off_y).max(1);
+        let mut area = Rect::new(full.x + off_x, full.y + off_y, w, h);
         if self.warn_bar_active() {
-            area.y += WARN_BAR_HEIGHT;
-            area.h -= WARN_BAR_HEIGHT;
+            let inset = WARN_BAR_HEIGHT.min(area.h.saturating_sub(1));
+            area.y += inset;
+            area.h -= inset;
         }
         Some(area)
     }
@@ -1591,7 +1595,6 @@ impl AquaWM {
         }
 
         let gaps = self.config.gaps.max(0);
-        let half_gap = gaps / 2;
         let output_ids: Vec<u64> = self.outputs.iter().map(|entry| entry.id).collect();
         for (oi, out_id) in output_ids.iter().copied().enumerate() {
             let Some(area) = self.usable_area_for(oi) else {
@@ -1607,43 +1610,36 @@ impl AquaWM {
                         .copied()
                 })
                 .unwrap_or(self.config.layout);
-            // Layout on a half-gap inset area and inset every tile so the outer
-            // and inner gaps are exactly `gaps` for both even and odd values.
-            let work = Rect::new(
-                area.x + half_gap,
-                area.y + half_gap,
-                area.w - 2 * half_gap,
-                area.h - 2 * half_gap,
+            // Compute gaps against the full usable area and reduce them
+            // uniformly if the cells are too small, so every tiled view is
+            // always placed with valid, non-overlapping geometry.
+            let tiled: Vec<usize> = self
+                .views
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| {
+                    self.is_view_on_output(out_id, v)
+                        && !v.floating
+                        && !v.fullscreen
+                        && !v.maximized
+                        && !v.unmanaged
+                })
+                .map(|(i, _)| i)
+                .collect();
+            let count = tiled.len() as i32;
+            let boxes = tiling::layout_boxes(
+                layout,
+                count,
+                area,
+                gaps,
+                self.config.nmaster,
+                self.config.mfact,
+                self.config.split_ratio,
             );
-            if work.w > 0 && work.h > 0 {
-                let tiled: Vec<usize> = self
-                    .views
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, v)| {
-                        self.is_view_on_output(out_id, v)
-                            && !v.floating
-                            && !v.fullscreen
-                            && !v.maximized
-                            && !v.unmanaged
-                    })
-                    .map(|(i, _)| i)
-                    .collect();
-                let count = tiled.len() as i32;
-                let boxes = match layout {
-                    Layout::Dwindle => tiling::dwindle(count, work, self.config.split_ratio),
-                    Layout::Grid => tiling::grid(count, work),
-                    Layout::Monocle => tiling::monocle(count, work),
-                    Layout::Master => {
-                        tiling::master_stack(count, work, self.config.nmaster, self.config.mfact)
-                    }
-                };
-                for (idx, b) in tiled.iter().copied().zip(boxes) {
-                    let tile = tiling::apply_tile_gaps(b, work, gaps);
-                    self.set_view_geometry(idx, tile.x, tile.y, tile.w, tile.h);
-                    self.configure_view(idx, tile.w, tile.h);
-                    self.place_view(idx);
-                }
+            for (idx, tile) in tiled.iter().copied().zip(boxes) {
+                self.set_view_geometry(idx, tile.x, tile.y, tile.w, tile.h);
+                self.configure_view(idx, tile.w, tile.h);
+                self.place_view(idx);
             }
 
             // Floating views keep their own geometry; give new ones a default.
