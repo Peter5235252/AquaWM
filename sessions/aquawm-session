@@ -20,4 +20,9 @@ if [ "$backend_given" -eq 0 ]; then
     set -- --backend udev "$@"
 fi
 
+# Prefer a per-user install when present so graphical sessions do not
+# accidentally launch an older system copy from PATH.
+if [ -x "$HOME/.local/bin/aquawm" ]; then
+    exec "$HOME/.local/bin/aquawm" "$@"
+fi
 exec aquawm "$@"
