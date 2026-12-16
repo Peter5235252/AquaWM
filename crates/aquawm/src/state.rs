@@ -3359,20 +3359,23 @@ impl AquaWM {
             if view.w <= 0 || view.h <= 0 || !view.rules_applied {
                 continue;
             }
-            let Some(location) = self.space.element_location(window) else {
+            let Some(slot_loc) = self.space.element_location(window) else {
                 continue;
             };
             let rect =
-                Rectangle::<i32, Logical>::new(location, (view.w.max(1), view.h.max(1)).into());
+                Rectangle::<i32, Logical>::new(slot_loc, (view.w.max(1), view.h.max(1)).into());
             if !rect.to_f64().contains(pos) {
                 continue;
             }
-            let local = pos - location.to_f64();
+            // Space hit-testing passes points relative to the surface-tree
+            // render origin (slot origin minus window geometry margin).
+            let render_loc = slot_loc - window.geometry().loc;
+            let local = pos - render_loc.to_f64();
             if window
                 .surface_under(local, WindowSurfaceType::ALL)
                 .is_some()
             {
-                return Some((window.clone(), location));
+                return Some((window.clone(), render_loc));
             }
         }
         None

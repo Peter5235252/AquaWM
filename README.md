@@ -55,7 +55,15 @@ per-window **Dual Kawase backdrop blur** behind transparent windows.
     with per-workspace layouts, floating, maximized, fullscreen (full output),
     sticky windows, exact odd/even gaps, MRU focus history and Alt-Tab-style
     MRU cycling, swap/master-resize actions, window rules, state protocol,
-    actions, and explicit xdg-shell popup grabs (pointer + keyboard);
+    actions, and explicit xdg-shell popup grabs (pointer + keyboard); tiling
+    uses an explicit per-output order (stable across hidden windows and
+    workspace moves), reduces gaps uniformly when the usable area is too small
+    so every tile stays valid, supports layout changes without losing
+    user-selected per-workspace layouts, opens floating-rule windows centered
+    in a cascade, keeps only one fullscreen window per output, exits
+    maximized/fullscreen before interactive move/resize, defers tiling-detach
+    until a drag crosses the click threshold, hit-tests against the painted
+    tile rect, and keeps floating windows reachable inside their output;
   - layer-shell (`wlr-layer-shell`) with exclusive zones, layer popups,
     frame callbacks, and pointer/keyboard focus forwarding (exclusive and
     on-demand keyboard interactivity);
@@ -107,8 +115,10 @@ per-window **Dual Kawase backdrop blur** behind transparent windows.
     space, per-output active workspaces and workspace layouts, independent
     tiling/floating/maximized/fullscreen arrangement, per-output scale,
     layer-shell maps, presentation feedback, capture, VRR (`vrr = 1` always,
-    `2` fullscreen-only) and gamma; connector add/remove hotplug is handled via
-    udev change events; DRM modes come from `config.outputs` (exact connector
+    `2` fullscreen-only) and gamma; connector add/remove hotplug and mode/scale
+    changes reflow and compact the horizontal topology (transferring views from
+    a removed output to the remaining output's active workspace and repairing
+    focus); DRM modes come from `config.outputs` (exact connector
     name then wildcard; omitted fields default to native mode: highest
     resolution and progressive highest refresh; unknown modes fall back to
     native); fractional scale propagation, session pause/activate handling,
