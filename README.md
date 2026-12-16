@@ -1,14 +1,55 @@
 # AquaWM
 
-AquaWM is a memory-safe tiling Wayland compositor written in **Rust** on
-[Smithay](https://github.com/Smithay/smithay). It is a complete port of the
-original **C++** AquaWM codebase built on **wlroots**, replacing wlroots with
-Smithay and embedded Lua configuration with a language-agnostic JSON-RPC
-configuration protocol. It includes a built-in eye-candy pipeline enabled by
-default: rounded corners, borders, shadows, animations, opacity effects, and
-per-window **Dual Kawase backdrop blur** behind transparent windows.
+> [!WARNING]
+> **AquaWM is an experimental, fast-moving project under active development.**
+> **There will be breaking changes.** Configuration fields and defaults,
+> JSON-RPC methods/events/state snapshots, keybinding and action semantics,
+> CLI flags, rendering/layout behavior, and internal APIs may change or be
+> removed at any time without migration shims or deprecation periods. Existing
+> config programs, scripts, and saved snapshots may stop working after an
+> update. Pin a commit if you need stability, keep your config in version
+> control, and test changes in a nested session first. AquaWM is not
+> production-ready and comes with no stability or daily-driver guarantee.
+
+AquaWM is an experimental tiling Wayland compositor written in **Rust** on
+[Smithay](https://github.com/Smithay/smithay). It began as a port of the
+original **C++** AquaWM codebase (which used **wlroots** and embedded Lua):
+AquaWM replaces wlroots with Smithay and replaces embedded scripting with a
+language-agnostic JSON-RPC configuration protocol. It is **not** a drop-in or
+parity-complete replacement; features, defaults, and behavior still differ
+from the original and continue to change. The tree currently includes a
+built-in eye-candy pipeline: rounded corners, borders, shadows, animations,
+opacity effects, and per-window **Dual Kawase backdrop blur** behind
+transparent windows.
+
+## Project status and compatibility
+
+- **Stability: experimental and fast-moving.** Breaking changes are expected,
+  not exceptional. There are no compatibility guarantees between commits or
+  releases.
+- **No stable API contract.** `schema_version` in config snapshots and
+  `AQUAWM_PROTOCOL_VERSION` over the config socket identify the current
+  development interfaces; they do not promise backward compatibility. Unknown
+  config fields are rejected, so even additive schema changes can break
+  existing config programs until they are updated.
+- **Uneven verification.** Pure logic and the nested winit path get the most
+  testing. The DRM/udev hardware path has been exercised mainly on one machine
+  with one GPU and one monitor. Multi-monitor hotplug, multi-GPU, XWayland,
+  input edge cases, protocol combinations, and varied GPU/driver setups are
+  less tested or untested.
+- **Documentation can lag the code.** This README and the examples describe
+  the current tree as best they can, but behavior can change faster than the
+  docs. Treat the source and `aquawm-ctl state` output as authoritative.
+- **Practical advice:** pin a known-good commit, keep configs in version
+  control, expect to edit configs after updates, avoid depending on exact
+  defaults or event ordering, and report or fix docs that have drifted.
 
 ## Safety policy
+
+This is a lint-enforced policy, not a formal proof of correctness or a security
+audit. First-party crates forbid `unsafe`, but logic bugs, rendering bugs,
+protocol mistakes, and issues in third-party code (including the vendored
+Smithay tree and `unsafe` inside external crates) are still possible.
 
 - Every first-party crate is compiled with `unsafe_code = "forbid"`.
 - `./scripts/check-no-unsafe.sh` fails if `unsafe` appears in first-party
@@ -24,10 +65,11 @@ per-window **Dual Kawase backdrop blur** behind transparent windows.
   - copying captured output pixels into client `wl_shm` / linear `dmabuf`
     buffers for screencopy and image capture (bounds checked, borrow confined
     to the copy callback).
-- The compositor is Rust/Smithay throughout: no C++ or wlroots remains, and
-  Lua is not embedded. A legacy `~/.config/tilewm/init.lua` path is only
-  honored as an executable config-program pathname when the new config path
-  does not exist; its contents are never interpreted by the compositor.
+- The compositor is Rust/Smithay throughout: no C++ or wlroots code remains in
+  this repository, and Lua is not embedded. A legacy
+  `~/.config/tilewm/init.lua` path is only honored as an executable
+  config-program pathname when the new config path does not exist; its contents
+  are never interpreted by the compositor.
 
 ## Workspace
 
@@ -35,7 +77,8 @@ per-window **Dual Kawase backdrop blur** behind transparent windows.
   gap geometry, layer geometry, rules with substring/exact/glob matching and
   case-insensitivity, effects config (decorations, animations, blur), image
   decoding (`image`), warning-bar fonts (`fontdb` + `fontdue`), path and
-  watch-relevance helpers. Pure logic, heavily unit-tested.
+  watch-relevance helpers. Pure logic covered by unit tests, though not every
+  edge case is tested.
 - `crates/aquawm-proto` — JSON-RPC 2.0 protocol types, events, NDJSON framing.
 - `crates/aquawm-config` — config broker thread: Unix socket server, client
   threads, config program spawning, recursive source-file watching, 10 ms
@@ -44,11 +87,14 @@ per-window **Dual Kawase backdrop blur** behind transparent windows.
 - `crates/aquawm-ctl` — `aquawm-ctl` CLI and headless `aquawm-configd` host.
 - `crates/aquawm-egl` — approved low-level safe-API shim (Wayland source,
   EGL/GLES bootstrap, framebuffer reset, shm/dmabuf capture copy).
-- `vendor/smithay` — locally patched Smithay 0.7 (third-party MIT code) adding
-  tablet-pad protocol objects (`zwp_tablet_pad_v2`, pad groups/rings/strips)
-  and XDND drag-and-drop bridging (`X11Wm`/`XwmOfferData` plus the generic
-  input DnD helpers).
-- `crates/aquawm` — the compositor binary:
+- `vendor/smithay` — a locally patched snapshot of Smithay 0.7 (third-party
+  MIT code, including its own `unsafe` code) adding tablet-pad protocol
+  objects (`zwp_tablet_pad_v2`, pad groups/rings/strips) and XDND
+  drag-and-drop bridging (`X11Wm`/`XwmOfferData` plus the generic input DnD
+  helpers). Local patches may be rebased or dropped as upstream evolves.
+- `crates/aquawm` — the compositor binary. The list below describes what is
+  implemented in this tree; it is not a claim that every feature and
+  interaction is complete, stable, or equally well tested:
   - Smithay + calloop + pure-Rust `wayland-server`, winit/GLES nested backend,
     and udev/DRM/GBM/libseat/libinput hardware backend;
   - xdg-shell toplevels/tiling (master, dwindle, grid, monocle), workspaces
@@ -207,6 +253,11 @@ over newline-delimited JSON, or delegates transport to `aquawm-ctl apply -`.
   window across outputs transfers it to that output.
 
 ### Snapshot schema and defaults
+
+> **Compatibility warning:** the config schema and its defaults are still
+> changing. Fields may be renamed, added, removed, or given different
+> semantics, and `schema_version` does not guarantee compatibility with older
+> config programs.
 
 A snapshot is a JSON object sent in `apply_config.params.config` with
 `schema_version: 1` and a numeric `revision`. Unknown fields are rejected;
@@ -399,19 +450,24 @@ cargo fmt --all -- --check
 ./scripts/check-no-unsafe.sh
 ```
 
-The test suite covers core geometry/config/protocol logic including exact
-odd/even gaps, richer rules and match modes, new actions, animation curves
-and colors, config broker spawning/watching/throttling, recursive source-file
-hot reload and long-running program restart, symlinked config watching,
-deferred config program startup, CLI end-to-end flows, language config
-programs, and error handling. Nested runtime checks also cover Wayland
-protocol globals, XWayland windows, rich rule outcomes, MRU focus restoration
-on close, per-window actions, bidirectional X11 clipboard bridging, signal
-shutdown, and per-window Dual Kawase blur (crisp desktop outside windows,
-blurred backdrop inside transparent/translucent windows with rounded masking).
+CI runs the unsafe guard, formatting, clippy, and `cargo test --workspace` on
+Ubuntu. Automated tests cover a substantial portion of the pure
+geometry/config/protocol logic and config-broker behavior, including exact
+gaps, rules, actions, animation helpers, hot reload, and CLI flows. Passing
+tests do not mean a feature is complete or stable.
 
-## Known gaps / parity notes
+Some additional runtime checks were done manually in a nested winit session
+and are not all automated in CI. These have included Wayland protocol globals,
+XWayland windows, rules, focus restoration, per-window actions, clipboard
+bridging, blur screenshots, tiling geometry, and clean shutdown. They are
+point-in-time checks on specific commits, not an exhaustive test matrix.
+Hardware DRM/udev testing has been much narrower: mainly a single-machine,
+single-GPU, single-monitor setup.
 
+## Known gaps and limitations (non-exhaustive)
+
+- AquaWM is not production-ready, has no security audit, and has no stable
+  configuration/protocol/CLI contract. Expect breaking changes between commits.
 - Multi-output is implemented for multiple connectors/CRTCs on the active DRM
   device with horizontal layout and udev connector hotplug. Multi-GPU output
   support (additional DRM devices with independent renderers) is not
@@ -425,7 +481,15 @@ blurred backdrop inside transparent/translucent windows with rounded masking).
   synthesized.
 - XWayland is spawned eagerly at startup (idle until an X11 client connects)
   unless `--no-xwayland` is passed; true lazy spawn on first X connection is
-  not implemented.
+  not implemented. X11/Wayland interoperability, clipboard/DnD, IME, tablet,
+  session-lock, capture, and newer protocol extensions have not been tested
+  against every client, toolkit, or compositor expectation.
+- The built-in default wallpaper path points at the author's local machine
+  path; set `wallpaper` explicitly to use your own image. Other defaults and
+  examples may similarly reflect one development setup.
+- Performance has not been benchmarked across GPUs, drivers, high-refresh
+  monitors, or multi-monitor workloads; blur and per-window caching behavior
+  may change as the renderer evolves.
 - linux-dmabuf exposes a v3 format global without v4 per-surface feedback;
   screen capture dmabuf buffers require linear single-plane ABGR/XBGR buffers.
 - Gamma control is applied on DRM hardware and accepted as a no-op on winit.

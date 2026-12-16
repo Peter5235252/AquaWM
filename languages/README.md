@@ -1,22 +1,32 @@
 # AquaWM config examples — every language
 
-AquaWM has no embedded scripting language: it supports **any and all
-programming languages** through the same language-agnostic protocol. A config
-program is just an executable that either:
+> [!WARNING]
+> **AquaWM is experimental and its config protocol/schema will have breaking
+> changes.** These examples track the current development tree, not a stable
+> API. Field names, defaults, JSON-RPC methods/events, actions, CLI syntax, and
+> snapshot formats may change without migration shims, so an example here may
+> stop working after an update. Treat them as demonstrations, not a
+> compatibility contract.
+
+AquaWM has no embedded scripting language. Its configuration protocol is
+intended to be language-agnostic: any language that can open a Unix socket or
+invoke `aquawm-ctl` should be able to configure it. A config program is an
+executable that either:
 
 1. connects to `$AQUAWM_CONFIG_SOCKET` and speaks newline-delimited JSON-RPC
    2.0 (`apply_config`), or
 2. calls `aquawm-ctl apply -` (which does the socket transport for it).
 
-Most examples are functionally identical snapshots so you can pick your
-favorite language; the Rust example intentionally uses a different
-configuration (custom keybindings/rules, `hu` keyboard, seven workspaces,
-monocle layout, pink borders, heavier blur/animation settings, custom opacity)
-to show the full schema works from any language. All examples leave the
-built-in eye-candy pipeline enabled, including Dual Kawase backdrop blur
+The examples are intended to express roughly equivalent configurations so you
+can compare languages, but they can drift apart as the schema evolves. The
+Rust example intentionally uses a different configuration (custom
+keybindings/rules, `hu` keyboard, seven workspaces, monocle layout, pink
+borders, heavier blur/animation settings, custom opacity) to show the schema
+being used from another language. All examples currently leave the built-in
+eye-candy pipeline enabled, including Dual Kawase backdrop blur
 (`effects.blur.enabled` defaults to `true`). They are representative, not an
-exhaustive list — if your language can open a Unix socket or run `aquawm-ctl`,
-it works.
+exhaustive list, and their behavior is only as stable as the protocol they
+target.
 
 ## Examples
 
@@ -73,13 +83,16 @@ install -m 644 languages/rust/config.rs ~/.config/aquawm/config.rs
 `$AQUAWM_CONFIG_SOCKET` when present, falling back to
 `$XDG_RUNTIME_DIR/aquawm/config.sock` and then `/tmp/aquawm-<uid>/config.sock`.
 
-## Instant hot reload in any language
+## Automatic hot reload (best-effort)
 
 While AquaWM is running, editing **any source file** in the config program's
-directory tree hot-reloads immediately:
+directory tree triggers a reload attempt. This is a best-effort development
+convenience, not a guarantee: failed builds/scripts keep the old config active,
+and watcher/backoff rules may change as the project evolves.
 
 - The directory is watched recursively with inotify and a very short 10 ms
-  debounce coalesces editor save bursts.
+  debounce coalesces editor save bursts. Directory watching and ignored-path
+  rules are implementation details and may change.
 - Editing the config program itself or a sibling source/helper file (`.py`,
   `.rs`, `.cpp`, `.c`, `.zig`, `.go`, `.java`, `.js`, `.ts`, `.lua`, `.pl`,
   `.rb`, `.php`, `.json`, …) triggers a reload.
@@ -100,8 +113,12 @@ directory tree hot-reloads immediately:
   compositor's stderr if a build fails; the old config stays active until the
   fixed source saves.
 
-The C, C++, Rust, Zig, Go, Java, Python, JavaScript, TypeScript, Perl, Lua,
-Bash and Fish examples were tested end-to-end against `aquawm-configd`:
-initial apply, source edit, rebuild where needed, and live re-apply to the
-compositor. The Ruby and PHP examples use the same stdlib-only Unix socket
-protocol and reload identically once their runtime is installed.
+At the time of writing, the C, C++, Rust, Zig, Go, Java, Python, JavaScript,
+TypeScript, Perl, Lua, Bash and Fish examples had been checked end-to-end
+against `aquawm-configd` in a development environment where their toolchains
+were installed (initial apply, source edit, rebuild where needed, and live
+re-apply). Those checks are point-in-time and may not all be automated in CI
+or cover every runtime version. The Ruby and PHP examples use the same
+stdlib-only Unix socket protocol but were not runtime-verified in that pass;
+they need their interpreters installed and will need updating whenever the
+schema or protocol changes.
