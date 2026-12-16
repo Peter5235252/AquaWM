@@ -94,6 +94,7 @@ def build_config():
             "duration_ms": 180,
             "curve": "ease-out",  # linear | ease-out | ease-in-out | spring
             "window_move": True,
+            "window_resize": True,
             "window_fade": True,
             "window_close": True,
             "border_transition": True,

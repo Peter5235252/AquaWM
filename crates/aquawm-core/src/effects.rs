@@ -199,6 +199,8 @@ pub struct Animations {
     pub duration_ms: i32,
     pub curve: AnimationCurve,
     pub window_move: bool,
+    /// Smoothly animate window size changes during tiling/layout transitions.
+    pub window_resize: bool,
     pub window_fade: bool,
     /// Fade a closed window's last rendered frame instead of popping it away.
     pub window_close: bool,
@@ -214,6 +216,7 @@ impl Default for Animations {
             duration_ms: 180,
             curve: AnimationCurve::EaseOut,
             window_move: true,
+            window_resize: true,
             window_fade: true,
             window_close: true,
             border_transition: true,

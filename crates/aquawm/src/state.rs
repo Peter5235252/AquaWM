@@ -116,8 +116,27 @@ pub struct MoveAnim {
     pub duration_ms: u32,
     pub from_x: f32,
     pub from_y: f32,
+    pub from_w: f32,
+    pub from_h: f32,
     pub to_x: f32,
     pub to_y: f32,
+    pub to_w: f32,
+    pub to_h: f32,
+}
+
+/// Highlighted target slot for a tiled window being dragged back into tiling.
+#[derive(Clone, Copy, Debug)]
+pub struct DropPreview {
+    pub view_id: u64,
+    pub output: u64,
+    pub rect: Rect,
+}
+
+struct DropTarget {
+    output_id: u64,
+    /// Visible tiling order after inserting the dragged view at the nearest slot.
+    new_order: Vec<u64>,
+    preview: Rect,
 }
 
 #[derive(Clone)]
@@ -221,6 +240,8 @@ pub struct ViewEntry {
     pub mapped_in_space: bool,
     pub render_x: f32,
     pub render_y: f32,
+    pub render_w: f32,
+    pub render_h: f32,
     pub anim: Option<MoveAnim>,
     pub opacity: f32,
     pub fade: Option<FadeAnim>,
@@ -353,6 +374,7 @@ pub struct AquaWM {
     pub mru_cycle: Option<MruCycle>,
     pub cursor_status: CursorStatus,
     pub closing: Vec<ClosingGhost>,
+    pub drop_preview: Option<DropPreview>,
     /// Which way each selection target is currently bridged (clipboard, primary).
     pub selection_owner: [SelectionOwner; 2],
     /// Active drag-and-drop icon surface, if a client drag is in progress.
@@ -533,6 +555,28 @@ fn constrain_floating_xy(
         bounds.y + (bounds.h - h) / 2
     };
     (nx, ny)
+}
+
+fn rect_distance_sq(px: f64, py: f64, rect: Rect) -> f64 {
+    let x0 = rect.x as f64;
+    let y0 = rect.y as f64;
+    let x1 = (rect.x + rect.w) as f64;
+    let y1 = (rect.y + rect.h) as f64;
+    let dx = if px < x0 {
+        x0 - px
+    } else if px > x1 {
+        px - x1
+    } else {
+        0.0
+    };
+    let dy = if py < y0 {
+        y0 - py
+    } else if py > y1 {
+        py - y1
+    } else {
+        0.0
+    };
+    dx * dx + dy * dy
 }
 
 impl AquaWM {
@@ -733,6 +777,7 @@ impl AquaWM {
             mru_cycle: None,
             cursor_status: CursorStatus::Default,
             closing: Vec::new(),
+            drop_preview: None,
             selection_owner: [SelectionOwner::None; 2],
             dnd_icon: None,
             screencopy_state,
@@ -1270,54 +1315,72 @@ impl AquaWM {
         self.views[idx].mapped_in_space = true;
     }
 
-    fn set_view_target(&mut self, idx: usize, x: i32, y: i32) {
-        let animate = self.config.animations.enabled
-            && self.config.animations.window_move
-            && self.config.animations.duration_ms > 0
-            && self.views[idx].mapped_in_space;
-        let v = &mut self.views[idx];
-        if v.x == x && v.y == y {
-            return;
-        }
-        if animate {
-            v.anim = Some(MoveAnim {
-                start: Instant::now(),
-                duration_ms: self.config.animations.duration_ms as u32,
-                from_x: v.render_x,
-                from_y: v.render_y,
-                to_x: x as f32,
-                to_y: y as f32,
-            });
-        } else {
-            v.render_x = x as f32;
-            v.render_y = y as f32;
-            v.anim = None;
-        }
-        v.x = x;
-        v.y = y;
-    }
-
-    /// Update a view's tile geometry. Size changes snap immediately so two
-    /// adjacent tiles never overlap or leave transient holes while animating
-    /// their positions; pure moves still animate.
+    /// Update a view's target geometry and animate position and/or size
+    /// toward it. Position and resize are controlled independently by
+    /// `animations.window_move` and `animations.window_resize`; if an
+    /// animation is interrupted, it starts from the current rendered rect.
     fn set_view_geometry(&mut self, idx: usize, x: i32, y: i32, w: i32, h: i32) {
         let w = w.max(1);
         let h = h.max(1);
-        let size_changed = self.views[idx].w != w || self.views[idx].h != h;
-        if size_changed {
-            let v = &mut self.views[idx];
-            v.x = x;
-            v.y = y;
-            v.w = w;
-            v.h = h;
+        let (old_x, old_y, old_w, old_h, target_changed, mapped) = {
+            let v = &self.views[idx];
+            (
+                v.render_x,
+                v.render_y,
+                v.render_w.max(1.0),
+                v.render_h.max(1.0),
+                v.x != x || v.y != y || v.w != w || v.h != h,
+                v.mapped_in_space,
+            )
+        };
+        if !target_changed {
+            return;
+        }
+        let anim_cfg = &self.config.animations;
+        let can_anim = anim_cfg.enabled && anim_cfg.duration_ms > 0 && mapped;
+        let pos_moving = (old_x - x as f32).abs() > 0.01 || (old_y - y as f32).abs() > 0.01;
+        let size_moving = (old_w - w as f32).abs() > 0.01 || (old_h - h as f32).abs() > 0.01;
+        let animate_pos = can_anim && anim_cfg.window_move && pos_moving;
+        let animate_size = can_anim && anim_cfg.window_resize && size_moving;
+        let duration_ms = anim_cfg.duration_ms.max(1) as u32;
+        let now = Instant::now();
+        let v = &mut self.views[idx];
+        v.x = x;
+        v.y = y;
+        v.w = w;
+        v.h = h;
+        if !animate_pos && !animate_size {
             v.render_x = x as f32;
             v.render_y = y as f32;
+            v.render_w = w as f32;
+            v.render_h = h as f32;
             v.anim = None;
-        } else {
-            self.set_view_target(idx, x, y);
-            self.views[idx].w = w;
-            self.views[idx].h = h;
+            return;
         }
+        let from_x = if animate_pos { old_x } else { x as f32 };
+        let from_y = if animate_pos { old_y } else { y as f32 };
+        let from_w = if animate_size { old_w } else { w as f32 };
+        let from_h = if animate_size { old_h } else { h as f32 };
+        if !animate_pos {
+            v.render_x = x as f32;
+            v.render_y = y as f32;
+        }
+        if !animate_size {
+            v.render_w = w as f32;
+            v.render_h = h as f32;
+        }
+        v.anim = Some(MoveAnim {
+            start: now,
+            duration_ms,
+            from_x,
+            from_y,
+            from_w,
+            from_h,
+            to_x: x as f32,
+            to_y: y as f32,
+            to_w: w as f32,
+            to_h: h as f32,
+        });
     }
 
     fn start_open_fade(&mut self, idx: usize) {
@@ -1399,15 +1462,23 @@ impl AquaWM {
             }
             let v = &mut self.views[idx];
             let from_x = v.x as f32 + 48.0 * direction as f32;
+            let vw = v.w as f32;
+            let vh = v.h as f32;
             v.render_x = from_x;
             v.render_y = v.y as f32;
+            v.render_w = vw;
+            v.render_h = vh;
             v.anim = Some(MoveAnim {
                 start: now,
                 duration_ms: duration,
                 from_x,
                 from_y: v.y as f32,
+                from_w: vw,
+                from_h: vh,
                 to_x: v.x as f32,
                 to_y: v.y as f32,
+                to_w: vw,
+                to_h: vh,
             });
             v.opacity = 0.0;
             v.fade = Some(FadeAnim {
@@ -1450,12 +1521,18 @@ impl AquaWM {
                 let eased = curve.apply(t);
                 let rx = anim.from_x + (anim.to_x - anim.from_x) * eased;
                 let ry = anim.from_y + (anim.to_y - anim.from_y) * eased;
+                let rw = (anim.from_w + (anim.to_w - anim.from_w) * eased).max(1.0);
+                let rh = (anim.from_h + (anim.to_h - anim.from_h) * eased).max(1.0);
                 self.views[idx].render_x = rx;
                 self.views[idx].render_y = ry;
+                self.views[idx].render_w = rw;
+                self.views[idx].render_h = rh;
                 if t >= 1.0 {
                     self.views[idx].anim = None;
                     self.views[idx].render_x = anim.to_x;
                     self.views[idx].render_y = anim.to_y;
+                    self.views[idx].render_w = anim.to_w;
+                    self.views[idx].render_h = anim.to_h;
                 }
                 position_updates.push((idx, rx.round() as i32, ry.round() as i32));
             }
@@ -1699,6 +1776,151 @@ impl AquaWM {
                 })
             })
             .collect()
+    }
+
+    fn tiling_drop_target(&self, view_id: u64) -> Option<DropTarget> {
+        let idx = self.view_index_by_id(view_id)?;
+        let view = &self.views[idx];
+        if !view.window.alive() || view.unmanaged || view.fullscreen || view.maximized {
+            return None;
+        }
+        let output_id = view.output;
+        let output_idx = self.output_index_by_id(output_id)?;
+        let area = self.usable_area_for(output_idx)?;
+        if area.w <= 0 || area.h <= 0 {
+            return None;
+        }
+        let entry = self.output_entry(output_id)?;
+        let layout = entry
+            .workspace_layouts
+            .get(entry.active_workspace as usize)
+            .copied()
+            .unwrap_or(self.config.layout);
+        let mut reduced = self.ordered_tiled_ids(output_id);
+        reduced.retain(|id| *id != view_id);
+        let cx = view.x as f64 + view.w.max(1) as f64 * 0.5;
+        let cy = view.y as f64 + view.h.max(1) as f64 * 0.5;
+        let mut nearest: Option<(usize, f64)> = None;
+        for (i, id) in reduced.iter().enumerate() {
+            let Some(ti) = self.view_index_by_id(*id) else {
+                continue;
+            };
+            let target_view = &self.views[ti];
+            let target_rect = Rect::new(
+                target_view.x,
+                target_view.y,
+                target_view.w.max(1),
+                target_view.h.max(1),
+            );
+            let d = rect_distance_sq(cx, cy, target_rect);
+            if nearest.is_none_or(|(_, best)| d < best) {
+                nearest = Some((i, d));
+            }
+        }
+        let insert_index = nearest.map(|(i, _)| i).unwrap_or(reduced.len());
+        let mut new_order = reduced;
+        new_order.insert(insert_index, view_id);
+        let boxes = tiling::layout_boxes(
+            layout,
+            new_order.len() as i32,
+            area,
+            self.config.gaps,
+            self.config.nmaster,
+            self.config.mfact,
+            self.config.split_ratio,
+        );
+        let preview = *boxes.get(insert_index)?;
+        Some(DropTarget {
+            output_id,
+            new_order,
+            preview,
+        })
+    }
+
+    /// Update or clear the live tiling drop-target highlight while dragging.
+    pub fn update_drop_preview(&mut self, view_id: u64, active: bool) {
+        if !active {
+            self.clear_drop_preview();
+            return;
+        }
+        let visible_floating = self.view_index_by_id(view_id).is_some_and(|idx| {
+            let v = &self.views[idx];
+            v.window.alive() && v.floating && !v.fullscreen && !v.maximized && !v.unmanaged
+        });
+        if !visible_floating {
+            self.clear_drop_preview();
+            return;
+        }
+        let next = self.tiling_drop_target(view_id).map(|target| DropPreview {
+            view_id,
+            output: target.output_id,
+            rect: target.preview,
+        });
+        let changed = match (&self.drop_preview, &next) {
+            (Some(a), Some(b)) => a.output != b.output || a.rect != b.rect,
+            (None, None) => false,
+            _ => true,
+        };
+        self.drop_preview = next;
+        if changed {
+            self.touch_scene();
+            self.request_redraw();
+        }
+    }
+
+    pub fn clear_drop_preview(&mut self) {
+        if self.drop_preview.take().is_some() {
+            self.touch_scene();
+            self.request_redraw();
+        }
+    }
+
+    /// Reinsert a dragged tiled window into the nearest tiling slot and animate
+    /// its snap back into the layout.
+    pub fn finish_tiled_drag(&mut self, view_id: u64) {
+        self.drop_preview = None;
+        let Some(target) = self.tiling_drop_target(view_id) else {
+            self.request_redraw();
+            return;
+        };
+        let target_ws = self
+            .output_entry(target.output_id)
+            .map(|entry| entry.active_workspace)
+            .unwrap_or(0);
+        let Some(entry) = self.output_entry_mut(target.output_id) else {
+            return;
+        };
+        if !entry.view_order.contains(&view_id) {
+            entry.view_order.push(view_id);
+        }
+        let new_order = target.new_order;
+        let mut slots: Vec<usize> = entry
+            .view_order
+            .iter()
+            .enumerate()
+            .filter(|(_, id)| new_order.contains(id))
+            .map(|(slot, _)| slot)
+            .collect();
+        if slots.len() == new_order.len() {
+            for (slot, id) in slots.drain(..).zip(new_order) {
+                entry.view_order[slot] = id;
+            }
+        }
+        let Some(idx) = self.view_index_by_id(view_id) else {
+            return;
+        };
+        self.views[idx].floating = false;
+        self.views[idx].workspace = target_ws;
+        self.active_output = target.output_id;
+        self.touch_scene();
+        self.arrange();
+        if self
+            .view_index_by_id(view_id)
+            .is_some_and(|i| self.is_view_visible_on_its_output(&self.views[i]))
+        {
+            self.focus_view(Some(view_id));
+        }
+        self.request_redraw();
     }
 
     /// Tile active-workspace views, position floating/maximized views, and sync
@@ -2456,6 +2678,15 @@ impl AquaWM {
         if !self.config.animations.enabled || !self.config.animations.window_close {
             self.closing.clear();
         }
+        if !self.config.animations.enabled {
+            for view in &mut self.views {
+                view.anim = None;
+                view.render_x = view.x as f32;
+                view.render_y = view.y as f32;
+                view.render_w = view.w.max(1) as f32;
+                view.render_h = view.h.max(1) as f32;
+            }
+        }
         self.apply_keymap();
         if let Some(keyboard) = self.seat.get_keyboard() {
             keyboard.change_repeat_info(
@@ -2777,6 +3008,8 @@ impl AquaWM {
             mapped_in_space: false,
             render_x: geometry.loc.x as f32,
             render_y: geometry.loc.y as f32,
+            render_w: geometry.size.w.max(1) as f32,
+            render_h: geometry.size.h.max(1) as f32,
             anim: None,
             opacity: 1.0,
             fade: None,
@@ -2867,6 +3100,9 @@ impl AquaWM {
             self.views[idx].y = ny;
             self.views[idx].render_x = nx as f32;
             self.views[idx].render_y = ny as f32;
+            self.views[idx].render_w = nw as f32;
+            self.views[idx].render_h = nh as f32;
+            self.views[idx].anim = None;
             let window = self.views[idx].window.clone();
             self.space.map_element(window, (nx, ny), false);
             self.views[idx].configured_size = Some((nw, nh));
@@ -2896,6 +3132,9 @@ impl AquaWM {
         self.views[idx].render_y = y as f32;
         self.views[idx].w = w;
         self.views[idx].h = h;
+        self.views[idx].render_w = w as f32;
+        self.views[idx].render_h = h as f32;
+        self.views[idx].anim = None;
         let window = self.views[idx].window.clone();
         self.space.map_element(window, (x, y), false);
     }
@@ -3002,6 +3241,8 @@ impl AquaWM {
             mapped_in_space: false,
             render_x: 0.0,
             render_y: 0.0,
+            render_w: 0.0,
+            render_h: 0.0,
             anim: None,
             opacity: 1.0,
             fade: None,
@@ -3356,14 +3597,20 @@ impl AquaWM {
             let Some(view) = self.views.iter().find(|v| &v.window == window) else {
                 continue;
             };
-            if view.w <= 0 || view.h <= 0 || !view.rules_applied {
+            if view.render_w <= 0.0 || view.render_h <= 0.0 || !view.rules_applied {
                 continue;
             }
             let Some(slot_loc) = self.space.element_location(window) else {
                 continue;
             };
-            let rect =
-                Rectangle::<i32, Logical>::new(slot_loc, (view.w.max(1), view.h.max(1)).into());
+            let rect = Rectangle::<i32, Logical>::new(
+                slot_loc,
+                (
+                    view.render_w.max(1.0).round() as i32,
+                    view.render_h.max(1.0).round() as i32,
+                )
+                    .into(),
+            );
             if !rect.to_f64().contains(pos) {
                 continue;
             }
@@ -3473,6 +3720,8 @@ impl AquaWM {
         self.views[idx].y = y;
         self.views[idx].render_x = x as f32;
         self.views[idx].render_y = y as f32;
+        self.views[idx].render_w = w as f32;
+        self.views[idx].render_h = h as f32;
         self.views[idx].anim = None;
         let window = self.views[idx].window.clone();
         self.space.map_element(window, (x, y), false);
@@ -3490,6 +3739,8 @@ impl AquaWM {
         self.views[idx].h = h;
         self.views[idx].render_x = x as f32;
         self.views[idx].render_y = y as f32;
+        self.views[idx].render_w = w.max(1) as f32;
+        self.views[idx].render_h = h.max(1) as f32;
         self.views[idx].anim = None;
         let window = self.views[idx].window.clone();
         self.space.map_element(window, (x, y), false);
@@ -3654,6 +3905,8 @@ impl AquaWM {
             v.h = h;
             v.render_x = x as f32;
             v.render_y = y as f32;
+            v.render_w = w as f32;
+            v.render_h = h as f32;
             v.anim = None;
         }
     }
@@ -3788,6 +4041,8 @@ impl AquaWM {
             v.h = h;
             v.render_x = x as f32;
             v.render_y = y as f32;
+            v.render_w = w as f32;
+            v.render_h = h as f32;
             v.anim = None;
         }
         if was_mapped {
@@ -3798,6 +4053,7 @@ impl AquaWM {
     }
 
     pub fn finish_view_grab(&mut self, id: u64) {
+        self.clear_drop_preview();
         if let Some(idx) = self.view_index_by_id(id) {
             self.fit_floating_view(idx, false);
         }
@@ -4274,6 +4530,18 @@ mod tests {
             assert!(r.x + r.w <= area.x + area.w);
             assert!(r.y + r.h <= area.y + area.h);
         }
+    }
+
+    #[test]
+    fn drop_target_distance_and_insertion_order() {
+        let a = Rect::new(0, 0, 640, 800);
+        let b = Rect::new(640, 0, 640, 800);
+        assert_eq!(rect_distance_sq(100.0, 100.0, a), 0.0);
+        assert!(rect_distance_sq(900.0, 100.0, a) > rect_distance_sq(900.0, 100.0, b));
+        let reduced = vec![1u64, 2, 3];
+        let mut with_drop = reduced;
+        with_drop.insert(1, 99);
+        assert_eq!(with_drop, vec![1, 99, 2, 3]);
     }
 
     #[test]

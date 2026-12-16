@@ -1150,8 +1150,8 @@ pub fn build_output_elements(
                         || !view.window.alive()
                         || view.fullscreen
                         || view.unmanaged
-                        || view.w <= 0
-                        || view.h <= 0
+                        || view.render_w <= 0.0
+                        || view.render_h <= 0.0
                     {
                         continue;
                     }
@@ -1160,9 +1160,11 @@ pub fn build_output_elements(
                     }
                     let x = view.render_x.round() as i32 - origin_x;
                     let y = view.render_y.round() as i32 - origin_y;
+                    let rw = view.render_w.max(1.0).round() as i32;
+                    let rh = view.render_h.max(1.0).round() as i32;
                     let area = Rectangle::<i32, Logical>::new(
                         (x - margin, y - margin).into(),
-                        (view.w + margin * 2, view.h + margin * 2).into(),
+                        (rw + margin * 2, rh + margin * 2).into(),
                     );
                     let dim = if state.focused == Some(view.id) {
                         1.0
@@ -1209,8 +1211,8 @@ pub fn build_output_elements(
                         || !view.window.alive()
                         || view.fullscreen
                         || view.unmanaged
-                        || view.w <= 0
-                        || view.h <= 0
+                        || view.render_w <= 0.0
+                        || view.render_h <= 0.0
                     {
                         continue;
                     }
@@ -1219,12 +1221,9 @@ pub fn build_output_elements(
                     }
                     let x = view.render_x.round() as i32 - origin_x;
                     let y = view.render_y.round() as i32 - origin_y;
-                    let rect = phys_rect(
-                        x - spread,
-                        y + spread / 2,
-                        view.w + spread * 2,
-                        view.h + spread,
-                    );
+                    let rw = view.render_w.max(1.0).round() as i32;
+                    let rh = view.render_h.max(1.0).round() as i32;
+                    let rect = phys_rect(x - spread, y + spread / 2, rw + spread * 2, rh + spread);
                     elements.push(OutputElement::Solid(SolidColorRenderElement::new(
                         Id::new(),
                         rect,
@@ -1268,17 +1267,19 @@ pub fn build_output_elements(
                     || !view.window.alive()
                     || view.fullscreen
                     || view.unmanaged
-                    || view.w <= 0
-                    || view.h <= 0
+                    || view.render_w <= 0.0
+                    || view.render_h <= 0.0
                 {
                     continue;
                 }
                 let x = view.render_x.round() as i32 - origin_x;
                 let y = view.render_y.round() as i32 - origin_y;
+                let rw = view.render_w.max(1.0).round() as i32;
+                let rh = view.render_h.max(1.0).round() as i32;
                 let color = view.border_color;
                 let area = Rectangle::<i32, Logical>::new(
                     (x - bw, y - bw).into(),
-                    (view.w + 2 * bw, view.h + 2 * bw).into(),
+                    (rw + 2 * bw, rh + 2 * bw).into(),
                 );
                 let dim = if state.focused == Some(view.id) {
                     1.0
@@ -1313,7 +1314,17 @@ pub fn build_output_elements(
         // Follow Space's z-order (back-to-front) so rounded rendering matches
         // hit-testing and focus stacking for overlapping floating/maximized
         // windows.
-        let active_views: Vec<(u64, i32, i32, i32, i32, f32)> = state
+        struct ActiveViewRender {
+            id: u64,
+            x: i32,
+            y: i32,
+            disp_w: i32,
+            disp_h: i32,
+            target_w: i32,
+            target_h: i32,
+            opacity: f32,
+        }
+        let active_views: Vec<ActiveViewRender> = state
             .space
             .elements()
             .filter_map(|window| state.views.iter().find(|v| &v.window == window))
@@ -1330,23 +1341,36 @@ pub fn build_output_elements(
                 } else {
                     inactive_opacity
                 };
-                (
-                    v.id,
-                    v.render_x.round() as i32 - origin_x,
-                    v.render_y.round() as i32 - origin_y,
-                    v.w,
-                    v.h,
-                    (v.opacity * dim * v.rule_opacity.unwrap_or(1.0)).clamp(0.0, 1.0),
-                )
+                ActiveViewRender {
+                    id: v.id,
+                    x: v.render_x.round() as i32 - origin_x,
+                    y: v.render_y.round() as i32 - origin_y,
+                    disp_w: v.render_w.max(1.0).round() as i32,
+                    disp_h: v.render_h.max(1.0).round() as i32,
+                    target_w: v.w,
+                    target_h: v.h,
+                    opacity: (v.opacity * dim * v.rule_opacity.unwrap_or(1.0)).clamp(0.0, 1.0),
+                }
             })
             .collect();
         let mut lower_windows: Vec<OutputElement> = Vec::new();
-        for (id, x, y, w, h, view_opacity) in active_views {
+        for ActiveViewRender {
+            id,
+            x,
+            y,
+            disp_w,
+            disp_h,
+            target_w,
+            target_h,
+            opacity: view_opacity,
+        } in active_views
+        {
             let Some(idx) = state.view_index_by_id(id) else {
                 continue;
             };
             let window = state.views[idx].window.clone();
             let is_fullscreen = state.views[idx].fullscreen;
+            let animating = state.views[idx].anim.is_some();
             let view_radius = if is_fullscreen { 0 } else { radius };
             // Match Space's placement: the surface-tree origin is offset by
             // the window geometry location (e.g. client-side decoration
@@ -1359,16 +1383,16 @@ pub fn build_output_elements(
             let win_elems: Vec<WaylandSurfaceRenderElement<GlesRenderer>> =
                 AsRenderElements::render_elements(&window, renderer, origin, scale, 1.0);
             let phys = Size::<i32, Physical>::from((
-                (w as f64 * scale_val).round().max(1.0) as i32,
-                (h as f64 * scale_val).round().max(1.0) as i32,
+                (target_w as f64 * scale_val).round().max(1.0) as i32,
+                (target_h as f64 * scale_val).round().max(1.0) as i32,
             ));
             let cached_frame = state.views[idx]
                 .last_frame
                 .as_ref()
                 .filter(|frame| {
                     frame.revision == scene_revision
-                        && frame.w == w
-                        && frame.h == h
+                        && frame.w == target_w
+                        && frame.h == target_h
                         && frame.texture.size().w == phys.w
                         && frame.texture.size().h == phys.h
                 })
@@ -1377,8 +1401,8 @@ pub fn build_output_elements(
                 tex
             } else {
                 let reusable = state.views[idx].last_frame.take().and_then(|frame| {
-                    (frame.w == w
-                        && frame.h == h
+                    (frame.w == target_w
+                        && frame.h == target_h
                         && frame.texture.size().w == phys.w
                         && frame.texture.size().h == phys.h)
                         .then_some(frame.texture)
@@ -1402,11 +1426,14 @@ pub fn build_output_elements(
                 texture: tex.clone(),
                 x,
                 y,
-                w,
-                h,
+                w: target_w,
+                h: target_h,
                 revision: scene_revision,
             });
-            if let Some((down, up, mask)) = &blur_programs {
+            if let Some((down, up, mask)) = &blur_programs
+                && !is_fullscreen
+                && !animating
+            {
                 let win_rect = Rectangle::<i32, Physical>::new(
                     (
                         (x as f64 * scale_val).round() as i32,
@@ -1478,15 +1505,20 @@ pub fn build_output_elements(
                 &buffer,
                 Some(elem_alpha),
                 None,
-                Some((w, h).into()),
+                Some((disp_w, disp_h).into()),
                 Kind::Unspecified,
             );
             if view_radius > 0 {
                 let Some(program) = rounded_program.clone() else {
                     continue;
                 };
+                let disp_phys_w = (disp_w as f64 * scale_val).round().max(1.0) as i32;
+                let disp_phys_h = (disp_h as f64 * scale_val).round().max(1.0) as i32;
                 let uniforms = vec![
-                    Uniform::new("size", UniformValue::_2f(phys.w as f32, phys.h as f32)),
+                    Uniform::new(
+                        "size",
+                        UniformValue::_2f(disp_phys_w as f32, disp_phys_h as f32),
+                    ),
                     Uniform::new(
                         "radius",
                         UniformValue::_1f(view_radius as f32 * scale_val as f32),
@@ -1497,7 +1529,7 @@ pub fn build_output_elements(
             } else {
                 elements.push(OutputElement::Texture(inner));
             }
-            if blur_programs.is_some() && !is_fullscreen {
+            if blur_programs.is_some() && !is_fullscreen && !animating {
                 // Raw surface elements of this window become part of the
                 // backdrop for windows stacked above it.
                 let abs_origin = Point::<i32, Physical>::from((
@@ -1537,7 +1569,8 @@ pub fn build_output_elements(
                 let bw = deco.border_width;
                 let x = view.render_x.round() as i32 - origin_x;
                 let y = view.render_y.round() as i32 - origin_y;
-                let (w, h) = (view.w, view.h);
+                let w = view.render_w.max(1.0).round() as i32;
+                let h = view.render_h.max(1.0).round() as i32;
                 for strip in [
                     phys_rect(x, y, w, bw),
                     phys_rect(x, y + h - bw, w, bw),
@@ -1586,7 +1619,8 @@ pub fn build_output_elements(
                 let bw = deco.border_width;
                 let x = view.render_x.round() as i32 - origin_x;
                 let y = view.render_y.round() as i32 - origin_y;
-                let (w, h) = (view.w, view.h);
+                let w = view.render_w.max(1.0).round() as i32;
+                let h = view.render_h.max(1.0).round() as i32;
                 let strips = [
                     phys_rect(x, y, w, bw),
                     phys_rect(x, y + h - bw, w, bw),
@@ -1605,6 +1639,51 @@ pub fn build_output_elements(
             }
         }
     }
+    // ----- live tiling drop preview (Hyprland-style snap target) -----
+    if let Some(preview) = &state.drop_preview
+        && preview.output == output_id
+    {
+        let x = preview.rect.x - origin_x;
+        let y = preview.rect.y - origin_y;
+        let w = preview.rect.w.max(1);
+        let h = preview.rect.h.max(1);
+        let accent = deco.active_border;
+        let fill = Color32F::new(
+            accent.r as f32 / 255.0,
+            accent.g as f32 / 255.0,
+            accent.b as f32 / 255.0,
+            0.10,
+        );
+        let stroke = Color32F::new(
+            accent.r as f32 / 255.0,
+            accent.g as f32 / 255.0,
+            accent.b as f32 / 255.0,
+            0.82,
+        );
+        let bw = 2.max(deco.border_width);
+        elements.push(OutputElement::Solid(SolidColorRenderElement::new(
+            Id::new(),
+            phys_rect(x, y, w, h),
+            ElementCommitCounter::default(),
+            fill,
+            Kind::Unspecified,
+        )));
+        for strip in [
+            phys_rect(x, y, w, bw),
+            phys_rect(x, y + h - bw, w, bw),
+            phys_rect(x, y, bw, h),
+            phys_rect(x + w - bw, y, bw, h),
+        ] {
+            elements.push(OutputElement::Solid(SolidColorRenderElement::new(
+                Id::new(),
+                strip,
+                ElementCommitCounter::default(),
+                stroke,
+                Kind::Unspecified,
+            )));
+        }
+    }
+
     // ----- closing-window fade-out ghosts (last rendered frames) -----
     if !state.closing.is_empty() {
         let ghost_program = if state.closing.iter().any(|g| g.radius > 0) {

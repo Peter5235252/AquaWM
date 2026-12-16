@@ -71,8 +71,11 @@ windows.
     user-selected per-workspace layouts, opens floating-rule windows centered
     in a cascade, keeps only one fullscreen window per output, exits
     maximized/fullscreen before interactive move/resize, defers tiling-detach
-    until a drag crosses the click threshold, hit-tests against the painted
-    tile rect, and keeps floating windows reachable inside their output;
+    until a drag crosses the click threshold, live-previews the nearest tiling
+    slot while dragging and fluidly snaps the window back into that slot with
+    an animated move/resize on release (Hyprland-style drop-to-tile), hit-tests
+    against the painted tile rect, and keeps floating windows reachable inside
+    their output;
   - layer-shell (`wlr-layer-shell`) with exclusive zones, layer popups,
     frame callbacks, and pointer/keyboard focus forwarding (exclusive and
     on-demand keyboard interactivity);
@@ -115,10 +118,12 @@ windows.
     the compositor degrades gracefully to an unblurred scene. Also includes
     the fallback-config warning bar and software cursor (client cursor images
     supported);
-  - animations: eased window move interpolation, window open fade, window
-    close fade from the last rendered frame, direction-aware workspace-switch
-    slide/fade with previous-workspace frame ghosts, and focus-border color
-    transitions; curves `linear`, `ease-out`, `ease-in-out` and `spring`;
+  - animations: eased window move and resize interpolation (tiling layout
+    transitions and drop-to-tile snaps animate position and size), window open
+    fade, window close fade from the last rendered frame, direction-aware
+    workspace-switch slide/fade with previous-workspace frame ghosts, and
+    focus-border color transitions; curves `linear`, `ease-out`,
+    `ease-in-out` and `spring`;
   - outputs and lifecycle: multi-output support over multiple connectors on
     the active DRM device, with outputs laid out left-to-right in desktop
     space, per-output active workspaces and workspace layouts, independent
@@ -287,6 +292,7 @@ Window rules accept `floating`, `workspace`, `fullscreen`, `maximized`,
     "duration_ms": 180,
     "curve": "ease-out",
     "window_move": true,
+    "window_resize": true,
     "window_fade": true,
     "window_close": true,
     "border_transition": true,

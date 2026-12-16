@@ -68,6 +68,9 @@ impl PointerGrab<AquaWM> for ViewGrab {
                 let nx = orig_x + delta.x.round() as i32;
                 let ny = orig_y + delta.y.round() as i32;
                 data.move_view_to(self.view_id, nx, ny);
+                // Tiled drags preview the nearest tiling slot they will snap
+                // back into on release; floating drags clear any old preview.
+                data.update_drop_preview(self.view_id, start_tiled);
             }
             GrabMode::Resize {
                 edges,
@@ -76,6 +79,7 @@ impl PointerGrab<AquaWM> for ViewGrab {
                 orig_w,
                 orig_h,
             } => {
+                data.clear_drop_preview();
                 let dx = delta.x.round() as i32;
                 let dy = delta.y.round() as i32;
                 let mut x = orig_x;
@@ -131,10 +135,20 @@ impl PointerGrab<AquaWM> for ViewGrab {
     ) {
         handle.button(data, event);
         if !handle.current_pressed().contains(&self.start_data.button) {
-            // A click without crossing the drag threshold never detached the
-            // tiled window, so there is no layout flash and no dock needed.
+            let redock = self.detached
+                && matches!(
+                    self.mode,
+                    GrabMode::Move {
+                        start_tiled: true,
+                        ..
+                    }
+                );
             handle.unset_grab(self, data, event.serial, event.time, true);
-            data.finish_view_grab(self.view_id);
+            if redock {
+                data.finish_tiled_drag(self.view_id);
+            } else {
+                data.finish_view_grab(self.view_id);
+            }
         }
     }
 
@@ -227,5 +241,7 @@ impl PointerGrab<AquaWM> for ViewGrab {
         &self.start_data
     }
 
-    fn unset(&mut self, _data: &mut AquaWM) {}
+    fn unset(&mut self, data: &mut AquaWM) {
+        data.clear_drop_preview();
+    }
 }
